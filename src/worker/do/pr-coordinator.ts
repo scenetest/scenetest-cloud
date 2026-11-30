@@ -36,6 +36,9 @@ import { artifactKey, readArtifactLog } from '../artifacts.ts'
 //                { kind: 'dispatch', run }              (a RunSpec batch)
 //                { kind: 'update', update }             (checkout + run
 //                  pipeline stages: { headSha, vector, stages: [{name,run}] })
+//   box → cloud: { kind: 'log', lines: [{ ts, source, line }] } — the agent's
+//                  own log, repo command output, and unit journals; stored in
+//                  box_log, never in the event log
 //
 // Viewer-channel wire format (WS, cookie-authed at the worker edge):
 //   cloud → viewer: { kind: 'event', id, runId, seq, payload }
@@ -64,6 +67,7 @@ import { artifactKey, readArtifactLog } from '../artifacts.ts'
 //   POST /retire                           — { boxId } → close sockets, drop queue
 //   POST /idle-check                       — run the idle-alarm logic now (test hook)
 //   POST /ingest/:runId                    — { events } → ingestAndFanout
+//   GET  /box-log?boxId=…                  — the boxes' shipped log as text
 
 interface EventsEnvelope {
   kind: 'events'
@@ -86,6 +90,11 @@ const REPLAY_PAGE = 1000
 // alarm knows what to retire (the DO can't read its own name).
 const BOX_ID_KEY = 'boxId'
 const IDLE_DEFAULT_MINUTES = 5
+// Shipped box-log lines kept per PR object (oldest pruned first), and the
+// per-line and per-message bounds the agent also applies.
+const BOX_LOG_KEEP = 50_000
+const BOX_LOG_LINE_MAX = 4096
+const BOX_LOG_BATCH_MAX = 500
 
 // The run/scene boundary events the D1 projections are derived from. Everything
 // else in the log (actions, assertions, …) is a fact for the live stream only —
@@ -169,6 +178,15 @@ export class PrCoordinator implements DurableObject {
          payload TEXT    NOT NULL,
          ts      INTEGER NOT NULL,
          UNIQUE (run_id, seq)
+       )`,
+    )
+    this.sql.exec(
+      `CREATE TABLE IF NOT EXISTS box_log (
+         id     INTEGER PRIMARY KEY AUTOINCREMENT,
+         box_id TEXT    NOT NULL,
+         ts     INTEGER NOT NULL,
+         source TEXT    NOT NULL,
+         line   TEXT    NOT NULL
        )`,
     )
     // Which box each run was dispatched to. A box may report events only for
@@ -310,7 +328,40 @@ export class PrCoordinator implements DurableObject {
       return Response.json({ ok: true, count: valid.length })
     }
 
+    if (url.pathname === '/box-log' && req.method === 'GET') {
+      const boxId = url.searchParams.get('boxId')
+      const rows = (
+        boxId
+          ? this.sql.exec('SELECT box_id, ts, source, line FROM box_log WHERE box_id = ? ORDER BY id', boxId)
+          : this.sql.exec('SELECT box_id, ts, source, line FROM box_log ORDER BY id')
+      ).toArray() as Array<{ box_id: string; ts: number; source: string; line: string }>
+      const text = rows
+        .map((r) => `${new Date(r.ts).toISOString()} ${r.box_id.slice(0, 8)} [${r.source}] ${r.line}\n`)
+        .join('')
+      return new Response(text, { headers: { 'content-type': 'text/plain; charset=utf-8' } })
+    }
+
     return new Response('Not Found', { status: 404 })
+  }
+
+  // Log lines are not activity: a stage's background server can print for
+  // the box's whole life, and counting that would keep an idle box forever.
+  private appendBoxLog(boxId: string, lines: unknown): void {
+    if (!Array.isArray(lines)) return
+    for (const l of lines.slice(0, BOX_LOG_BATCH_MAX) as Array<Record<string, unknown>>) {
+      if (typeof l?.line !== 'string') continue
+      this.sql.exec(
+        'INSERT INTO box_log (box_id, ts, source, line) VALUES (?, ?, ?, ?)',
+        boxId,
+        typeof l.ts === 'number' ? l.ts : Date.now(),
+        typeof l.source === 'string' ? l.source.slice(0, 64) : 'box',
+        l.line.slice(0, BOX_LOG_LINE_MAX),
+      )
+    }
+    this.sql.exec(
+      'DELETE FROM box_log WHERE id <= (SELECT MAX(id) FROM box_log) - ?',
+      BOX_LOG_KEEP,
+    )
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -320,6 +371,11 @@ export class PrCoordinator implements DurableObject {
       parsed = JSON.parse(message)
     } catch {
       ws.send(JSON.stringify({ kind: 'error', message: 'not json' }))
+      return
+    }
+    if ((parsed as { kind?: unknown })?.kind === 'log') {
+      const [role, boxId] = this.state.getTags(ws)
+      if (role === 'box' && boxId) this.appendBoxLog(boxId, (parsed as { lines?: unknown }).lines)
       return
     }
     const envelope = parsed as Partial<EventsEnvelope>

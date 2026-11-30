@@ -97,7 +97,30 @@ at first boot. Provision-time `user_data` (written by
 Nothing else crosses the boundary: the image has no sshd, ufw drops all
 unsolicited inbound traffic, the box only ever connects outbound, and the
 bearer token it holds dies with the box. Debugging a box means reading what
-it reports (the channel, `wrangler tail`); there is no way in.
+it reports; there is no way in.
+
+### The box log
+
+The agent ships its own log lines, the output of every repo command (git,
+each stage, each scenes batch), and the journal of the units in
+`SCENETEST_LOG_UNITS` (the image sets `scenetest-docker.service`) up the
+channel as `{ kind: 'log', lines }`. Lines wait in the agent until the
+channel is connected, so a clone that fails at boot still arrives. The PR
+coordinator keeps the newest 50,000 lines per PR in its SQLite (`box_log`),
+outside the event log. Signed-in users read them as plain text:
+
+```
+GET /api/cloud/repos/:owner/:name/pr/:number/box-log[?box=<boxId>]
+```
+
+Each line reads `<time> <box id prefix> [<source>] <text>`, where source is
+`agent`, `git`, `stage:<name>`, `scenes:<runId>` or `unit:<unit>`. Log
+traffic doesn't count as activity, so a chatty background server can't hold
+off the idle teardown.
+
+Stages and scenes batches run as child processes the agent awaits, one
+queued update or dispatch at a time, in arrival order. The agent keeps
+serving its local ingest and channel while a stage runs.
 
 ### Project hooks
 

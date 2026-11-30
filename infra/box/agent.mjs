@@ -24,6 +24,8 @@
 //      scenes command can consume it. (v0 — a richer hand-off to the CLI
 //      comes with the receiver-core integration.)
 //   6. Power off when the channel closes with "box retired".
+//   7. Ship its own log lines, every repo command's output, and the journal
+//      of the units in SCENETEST_LOG_UNITS up the channel as {kind:'log'}.
 //
 // Privilege split (docs/threat-model.md): the agent runs as root and holds
 // the bearer token. Every repo-supplied command — git operations on the
@@ -41,6 +43,7 @@ import { appendFileSync, chownSync, existsSync, mkdirSync, realpathSync } from '
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { format } from 'node:util'
 
 // ---------- pure helpers (exported for tests) ---------------------------------
 
@@ -116,11 +119,71 @@ function lookupUser(name) {
   return { name, uid: Number(uid), gid: Number(gid), home }
 }
 
-const log = (...args) => console.log(new Date().toISOString(), ...args)
+// ---------- log shipping ------------------------------------------------------
+
+const LOG_BUFFER_MAX = 5000
+const LOG_LINE_MAX = 4096
+const LOG_BATCH = 500
+const logBuffer = [] // { ts, source, line }, oldest first, until the channel takes them
+let droppedLines = 0
+
+function shipLine(source, line) {
+  if (logBuffer.length >= LOG_BUFFER_MAX) {
+    logBuffer.shift()
+    droppedLines++
+  }
+  const clamped = line.length > LOG_LINE_MAX ? `${line.slice(0, LOG_LINE_MAX)}…` : line
+  logBuffer.push({ ts: Date.now(), source, line: clamped })
+}
+
+function flushLog() {
+  if (ws?.readyState !== WebSocket.OPEN) return
+  if (droppedLines > 0) {
+    logBuffer.unshift({ ts: Date.now(), source: 'agent', line: `log buffer full: dropped ${droppedLines} older line(s)` })
+    droppedLines = 0
+  }
+  while (logBuffer.length > 0) ws.send(JSON.stringify({ kind: 'log', lines: logBuffer.splice(0, LOG_BATCH) }))
+}
+
+const log = (...args) => {
+  const line = format(...args)
+  console.log(new Date().toISOString(), line)
+  shipLine('agent', line)
+}
+
+// Ship a child's output line by line under `source`, copying it to `out`
+// (the agent's stdout/stderr, so the journal keeps it too) when given.
+function pipeLines(stream, out, source) {
+  let partial = ''
+  stream.setEncoding('utf8')
+  stream.on('data', (chunk) => {
+    out?.write(chunk)
+    const lines = (partial + chunk).split('\n')
+    partial = lines.pop()
+    for (const line of lines) shipLine(source, line)
+  })
+  stream.on('end', () => {
+    if (partial) shipLine(source, partial)
+  })
+}
+
+// Ship the journal of other units on the box (the run user's rootless
+// Docker), from the start of this boot: their failures happen before and
+// outside the agent.
+function tailUnits(units) {
+  for (const unit of units) {
+    const child = spawn('journalctl', ['--follow', '--boot', '--output=cat', '--no-pager', '--unit', unit], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    pipeLines(child.stdout, null, `unit:${unit}`)
+    child.on('error', (err) => log(`journal tail for ${unit} failed: ${err.message}`))
+    child.on('exit', (code) => log(`journal tail for ${unit} exited ${code}`))
+  }
+}
 
 // ---------- running repo commands ----------------------------------------------
 
-// spawn/execFileSync options that run a child as the repo-command user.
+// spawn options that run a child as the repo-command user.
 // Setting uid/gid makes libuv call setgroups(0) first, so the child gets no
 // supplementary groups: adding that user to a group (docker, sudo, ...) has
 // no effect on repo commands.
@@ -142,8 +205,20 @@ function boxEnv() {
   }
 }
 
-function runRepoSync(file, args, opts = {}) {
-  return execFileSync(file, args, { stdio: ['ignore', 'inherit', 'inherit'], ...asRunUser(), ...opts })
+// Run a repo command to completion as the run user, shipping its output.
+// Resolves on the process's exit, not on its output closing: a stage that
+// starts a background server leaves the pipes open for the box's lifetime.
+function runRepo(file, args, { source, ...opts } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(file, args, { stdio: ['ignore', 'pipe', 'pipe'], ...asRunUser(), ...opts })
+    pipeLines(child.stdout, process.stdout, source ?? file)
+    pipeLines(child.stderr, process.stderr, source ?? file)
+    child.on('error', reject)
+    child.on('exit', (code, signal) => {
+      if (code === 0) resolve()
+      else reject(new Error(`${source ?? file} exited ${signal ?? code}`))
+    })
+  })
 }
 
 // The cloud metadata endpoint serves this droplet's user_data, which carries
@@ -169,8 +244,7 @@ const runEndByRun = new Map() // runId -> run:end payload (settles the verdict)
 
 // The checkout directory, owned by the repo-command user. Created empty in
 // test mode (SCENETEST_SKIP_CHECKOUT=1) so commands still get a cwd of their own.
-function prepareRepoDir() {
-  const dir = join(WORK_DIR, 'repo')
+async function prepareRepoDir(dir) {
   const fresh = !existsSync(dir)
   if (fresh) {
     mkdirSync(dir)
@@ -183,9 +257,9 @@ function prepareRepoDir() {
     // arrives as pipeline stages in an 'update' message (the default
     // pipeline's stage runs scenetest/box-setup.sh, so hook-era repos behave
     // the same).
-    runRepoSync('git', ['init', '-q', dir])
-    runRepoSync('git', ['-C', dir, 'remote', 'add', 'origin', `https://github.com/${REPO}.git`])
-    checkoutSha(dir, HEAD_SHA)
+    await runRepo('git', ['init', '-q', dir])
+    await runRepo('git', ['-C', dir, 'remote', 'add', 'origin', `https://github.com/${REPO}.git`])
+    await checkoutSha(dir, HEAD_SHA)
   }
   return dir
 }
@@ -194,9 +268,9 @@ function prepareRepoDir() {
 // repo-command user like everything else touching the checkout: earlier
 // stages could have written .git/config (core.fsmonitor, hooks), and git
 // executes what it finds there.
-function checkoutSha(repoDir, sha) {
-  runRepoSync('git', ['-C', repoDir, 'fetch', '-q', '--depth', '1', 'origin', sha])
-  runRepoSync('git', ['-C', repoDir, 'checkout', '-q', 'FETCH_HEAD'])
+async function checkoutSha(repoDir, sha) {
+  await runRepo('git', ['-C', repoDir, 'fetch', '-q', '--depth', '1', 'origin', sha])
+  await runRepo('git', ['-C', repoDir, 'checkout', '-q', 'FETCH_HEAD'])
 }
 
 // ---------- pipeline updates --------------------------------------------------
@@ -214,14 +288,14 @@ async function applyUpdate(update, repoDir) {
   let current = 'checkout'
   try {
     if (headSha && process.env.SCENETEST_SKIP_CHECKOUT !== '1') {
-      checkoutSha(repoDir, headSha)
+      await checkoutSha(repoDir, headSha)
     }
     if (headSha) currentSha = headSha
     for (const stage of stages) {
       current = stage.name
       if (!stage.run) continue
       log(`stage ${stage.name}: ${stage.run}`)
-      runRepoSync('bash', ['-c', stage.run], { cwd: repoDir })
+      await runRepo('bash', ['-c', stage.run], { cwd: repoDir, source: `stage:${stage.name}` })
     }
     await fetch(`${INGEST_URL}/api/boxes/${BOX_ID}/ready`, {
       method: 'POST',
@@ -332,7 +406,7 @@ function runBatch(run, repoDir) {
 
   const child = spawn('bash', ['-c', command], {
     cwd: repoDir,
-    stdio: ['ignore', 'inherit', 'inherit'],
+    stdio: ['ignore', 'pipe', 'pipe'],
     ...asRunUser({
       SCENETEST_RUN_ID: run.runId,
       // Carries dispatch intent (run all / a subset of scene ids). The CLI
@@ -345,6 +419,8 @@ function runBatch(run, repoDir) {
       SCENETEST_REPORT_URL: `${localIngest}/events/${run.runId}`,
     }),
   })
+  pipeLines(child.stdout, process.stdout, `scenes:${run.runId}`)
+  pipeLines(child.stderr, process.stderr, `scenes:${run.runId}`)
 
   child.on('exit', (code) => {
     log(`batch ${run.runId} exited ${code}`)
@@ -372,6 +448,14 @@ function runBatch(run, repoDir) {
 
 // ---------- the channel -------------------------------------------------------
 
+// Updates and dispatches run in arrival order: a dispatch must not start
+// while the stages queued before it are still running. Commands skip the
+// queue.
+let workQueue = Promise.resolve()
+function enqueue(task) {
+  workQueue = workQueue.then(task).catch((err) => log(`work item failed: ${err.message}`))
+}
+
 function connectChannel(repoDir, attempt = 0) {
   const url = `${INGEST_URL.replace(/^http/, 'ws')}/api/boxes/${BOX_ID}/channel?token=${encodeURIComponent(TOKEN)}`
   ws = new WebSocket(url)
@@ -379,6 +463,7 @@ function connectChannel(repoDir, attempt = 0) {
   ws.addEventListener('open', () => {
     attempt = 0
     log('channel connected')
+    flushLog()
   })
 
   ws.addEventListener('message', (e) => {
@@ -388,8 +473,8 @@ function connectChannel(repoDir, attempt = 0) {
     } catch {
       return
     }
-    if (msg.kind === 'dispatch' && isSafeRunId(msg.run?.runId)) runBatch(msg.run, repoDir)
-    else if (msg.kind === 'update') void applyUpdate(msg.update, repoDir)
+    if (msg.kind === 'dispatch' && isSafeRunId(msg.run?.runId)) enqueue(() => runBatch(msg.run, repoDir))
+    else if (msg.kind === 'update') enqueue(() => applyUpdate(msg.update, repoDir))
     else if (msg.kind === 'command' && isSafeRunId(msg.runId)) {
       appendFileSync(
         join(WORK_DIR, `${msg.runId}.commands.jsonl`),
@@ -420,9 +505,16 @@ function connectChannel(repoDir, attempt = 0) {
 
 function main() {
   loadConfig()
+  setInterval(flushLog, 1000)
+  const units = (process.env.SCENETEST_LOG_UNITS ?? '').split(/\s+/).filter(Boolean)
+  if (units.length > 0) tailUnits(units)
   if (runAs && process.env.SCENETEST_BLOCK_METADATA === '1') blockMetadata()
   mkdirSync(WORK_DIR, { recursive: true })
-  const repoDir = prepareRepoDir()
+  const repoDir = join(WORK_DIR, 'repo')
+  // The clone is the first work item, not a step before connecting: a failed
+  // clone reaches the shipped log, and the update queued behind it fails and
+  // retires the box.
+  enqueue(() => prepareRepoDir(repoDir))
   startLocalIngest()
 
   // No bare "ready" on boot: readiness is the outcome of the queued pipeline

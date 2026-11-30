@@ -127,6 +127,7 @@ EnvironmentFile=/etc/scenetest/run.env
 Environment=SCENETEST_RUN_AS=scenetest-run
 Environment=SCENETEST_BLOCK_METADATA=1
 Environment=DOCKER_HOST=unix:///run/scenetest-docker/docker.sock
+Environment=SCENETEST_LOG_UNITS=scenetest-docker.service
 ExecStart=/usr/bin/node /opt/scenetest/agent.mjs
 Restart=on-failure
 RestartSec=5

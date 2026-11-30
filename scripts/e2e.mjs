@@ -581,7 +581,7 @@ async function main() {
       // moves the checkout, and stages must see the sha it moved to.
       headSha: 'agbox2',
       vector: { setup: 'hash-setup-1' },
-      stages: [{ name: 'setup', run: 'env > stage-env.txt && id -u > stage-uid.txt && touch stage-ran.marker' }],
+      stages: [{ name: 'setup', run: 'echo stage-says-hello && touch stage-started && sleep 3 && env > stage-env.txt && id -u > stage-uid.txt && touch stage-ran.marker' }],
       // The scenes command from pipeline.json rides the update. This stands
       // in for `scenetest --report-url $SCENETEST_REPORT_URL`: POST the
       // batched {events:[{seq,payload}]} envelope the 0.15 CLI sends, with a
@@ -624,6 +624,14 @@ async function main() {
 
   check('agent connected its channel',
     await waitFor(() => agentLog.includes('channel connected')), agentLog)
+  // Stages run asynchronously: while one sleeps, the agent still answers its
+  // local ingest. (A blocking stage held every request until it finished.)
+  await waitFor(() => existsSync(join(agentRepo, 'stage-started')), 8000)
+  const midStageStart = Date.now()
+  const midStage = await fetch('http://127.0.0.1:4998/events/..%2Fx', { method: 'POST', body: '{}' })
+  check('agent answers its local ingest while a stage runs',
+    midStage.status === 400 && Date.now() - midStageStart < 1500 && !existsSync(join(agentRepo, 'stage-ran.marker')),
+    `status ${midStage.status} after ${Date.now() - midStageStart}ms`)
   check('agent ran the queued pipeline stage',
     await waitFor(() => existsSync(join(agentRepo, 'stage-ran.marker'))), agentLog)
   // The stage's environment is commandEnv()'s allowlist: no bearer token,
@@ -693,6 +701,17 @@ async function main() {
       const replay = await collectWs('/api/cloud/repos/demo/watched/pr/10/ws', cookie, 1200)
       return replay.events.some((e) => e.type === 'action:start')
     }, 5000))
+  // The agent ships its own log and repo command output up the channel; the
+  // PR's box-log endpoint serves it to signed-in users only.
+  const boxLog = async () => (await fetch(`${BASE}/api/cloud/repos/demo/watched/pr/10/box-log`, { headers: { cookie } })).text()
+  check('box log has the agent\'s own lines',
+    await waitFor(async () => (await boxLog()).includes('[agent] channel connected'), 5000), await boxLog())
+  check('box log has the stage\'s output under its stage name',
+    (await boxLog()).includes('[stage:setup] stage-says-hello'), await boxLog())
+  check('box log has the scenes command output under its run',
+    /\[scenes:e2e-agent-run\] \{"ok":true/.test(await boxLog()), await boxLog())
+  check('box log refuses a request without a session',
+    (await fetch(`${BASE}/api/cloud/repos/demo/watched/pr/10/box-log`)).status === 401)
   agent.kill('SIGTERM')
 
   // A failed pipeline stage retires the box (its runs cancel; reaper would

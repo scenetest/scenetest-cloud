@@ -126,6 +126,22 @@ export const listPrRuns: AuthedHandler = async (_req, env, _ctx, params) => {
   return Response.json({ runs: rows.results ?? [] })
 }
 
+// GET /api/cloud/repos/:owner/:name/pr/:number/box-log[?box=<boxId>] — what
+// the PR's boxes shipped up their channel: the agent's log, repo command
+// output, and unit journals. The text comes from repo code, so it is served
+// as plain text the browser must not sniff into anything else.
+export const getPrBoxLog: AuthedHandler = async (req, env, _ctx, params) => {
+  const prNumber = Number(params.number)
+  if (!Number.isFinite(prNumber)) return Response.json({ error: 'bad pr number' }, { status: 400 })
+  const box = new URL(req.url).searchParams.get('box')
+  const res = await prCoordinator(env, `${params.owner}/${params.name}`, prNumber).fetch(
+    `https://do/box-log${box ? `?boxId=${encodeURIComponent(box)}` : ''}`,
+  )
+  return new Response(res.body, {
+    headers: { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff' },
+  })
+}
+
 // GET /api/cloud/repos/:owner/:name/pr/:number/runs/:runId — one run's report:
 // its event log folded into scenes, each with its assertions and timeline.
 // The PR in the path is the authority: a run belonging to another PR is a 404

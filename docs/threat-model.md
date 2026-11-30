@@ -81,6 +81,9 @@ coordinator, git fetches, package and image downloads.
   status on their head commit shows whatever their code reports.
 - Write any events into their own runs' logs, and so into the dashboard for
   their PR.
+- Write anything into the box log that signed-in users read, since it
+  carries repo command output. The endpoint serves it as plain text with
+  `nosniff`, and the coordinator caps it at 50,000 lines per PR.
 - Read what the agent writes to its work directory: run logs and the
   commands that signed-in users send to the box.
 - Leave background processes running until the box is retired.
