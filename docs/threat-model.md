@@ -32,6 +32,7 @@ Every command that comes from the repo runs as the `scenetest-run` user:
 
 - git operations on the checkout
 - pipeline stages
+- report commands and the builtin report collectors
 - the `scenes` command
 
 These commands get a fixed environment:
@@ -40,6 +41,8 @@ These commands get a fixed environment:
   `DOCKER_HOST`
 - `SCENETEST_BOX_ID`, `SCENETEST_REPO`, `SCENETEST_HEAD_SHA` (the sha the
   checkout is at), `SCENETEST_BASE_SHA` and `SCENETEST_BASE_REF`
+- for a stage, `SCENETEST_STAGE`, `SCENETEST_STAGE_HASH` and
+  `SCENETEST_REPORT_URL` (the stage's report endpoint)
 - for a scene batch, `SCENETEST_RUN_ID`, `SCENETEST_SUBSET`,
   `SCENETEST_LOCAL_INGEST` and `SCENETEST_REPORT_URL`
 
@@ -83,7 +86,14 @@ coordinator, git fetches, package and image downloads.
   their PR.
 - Write anything into the box log that signed-in users read, since it
   carries repo command output. The endpoint serves it as plain text with
-  `nosniff`, and the coordinator caps it at 50,000 lines per PR.
+  `nosniff`. The agent ships repo output at up to 200 lines per second, and
+  the coordinator keeps 50,000 lines per PR.
+- Write static-analysis reports for their own PR's stages, with any
+  content. The agent tags a report with the stage's hash from its own
+  vector and relays nothing for a stage outside it, so a repo command can't
+  choose the hash a report lands under. The overview tables are global and
+  keyed only by stage and hash: if another repo's stage has exactly the same
+  inputs, it shares the hash and sees the same report.
 - Read what the agent writes to its work directory: run logs and the
   commands that signed-in users send to the box.
 - Leave background processes running until the box is retired.
@@ -98,7 +108,7 @@ coordinator, git fetches, package and image downloads.
   - call `/api/boxes/:id/ready`, `/api/events/:runId` or `/api/runs/:runId/complete`
 - Settle or write events into another box's runs. The PR coordinator accepts
   events only from the box socket, and only for runs that were dispatched to
-  that box.
+  that box. Logs and reports also come from the box socket only.
 - Accept connections from the internet. Published ports and listening
   services are dropped at the box's firewall, which only root can change.
 - Write files outside the work directory through the agent. Run ids are

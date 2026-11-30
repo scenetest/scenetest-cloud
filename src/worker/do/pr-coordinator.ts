@@ -2,6 +2,9 @@ import type { Env } from '../env.ts'
 import type { RunEvent } from '../db.ts'
 import type { HomeTile } from './home-coordinator.ts'
 import { artifactKey, readArtifactLog } from '../artifacts.ts'
+import type { ReportItem } from '../reports.ts'
+import { ingestReports } from '../reports-ingest.ts'
+import { parseReport } from '../report-adapters.ts'
 
 // One Durable Object per PR: the coordination point between the PR's box and
 // the rest of the system. It terminates the box's single outbound WebSocket
@@ -31,6 +34,14 @@ import { artifactKey, readArtifactLog } from '../artifacts.ts'
 //   box → cloud: { kind: 'events', runId, events: [{ seq, payload }] }
 //     — same shape as the HTTP ingest body plus runId; payloads stay opaque
 //       (envelope-grade checks only, so newer event types relay through).
+//   box → cloud: { kind: 'report-raw', name, type, inputHash, raw, tool?, root? }
+//     — static-analysis stage output (#25), NOT a run event: stage-scoped, no
+//       runId, keyed by the report's content hash. The worker parses `raw` with
+//       the type's adapter (report-adapters.ts) and upserts the overview_*
+//       tables (global, deduped by hash). See src/worker/reports.ts.
+//   box → cloud: { kind: 'report', stage, inputHash, reports: [ReportItem] }
+//     — the same, but pre-normalized (a producer that already emits items, and
+//       the unit/e2e path). Stored directly, no adapter.
 //   cloud → box: { kind: 'command', runId?, command } (a protocol Command;
 //                  runId present only when the command targets a run)
 //                { kind: 'dispatch', run }              (a RunSpec batch)
@@ -67,12 +78,35 @@ import { artifactKey, readArtifactLog } from '../artifacts.ts'
 //   POST /retire                           — { boxId } → close sockets, drop queue
 //   POST /idle-check                       — run the idle-alarm logic now (test hook)
 //   POST /ingest/:runId                    — { events } → ingestAndFanout
-//   GET  /box-log?boxId=…                  — the boxes' shipped log as text
+//   POST /report-ingest                    — { stage, inputHash, reports } → overview_*
+//   GET  /box-log?boxId=&sinceId=&limit=   — a page of the boxes' shipped log as text
 
 interface EventsEnvelope {
   kind: 'events'
   runId: string
   events: RunEvent[]
+}
+
+interface ReportEnvelope {
+  kind: 'report'
+  stage: string
+  inputHash: string
+  reports: ReportItem[]
+}
+
+// The box's raw report output (#25): the worker parses it with the type's
+// adapter, so the parsing lives in one place and stays off the box. `name` is
+// the report's name (the overview `stage` column); `root` is the checkout dir,
+// for relativizing file paths.
+interface RawReportEnvelope {
+  kind: 'report-raw'
+  name: string
+  type: string
+  inputHash: string
+  raw: string
+  tool?: string
+  root?: string
+  exitCode?: number
 }
 
 // A stored log row, as returned by the ingest RETURNING clause: `id` is the
@@ -95,6 +129,8 @@ const IDLE_DEFAULT_MINUTES = 5
 const BOX_LOG_KEEP = 50_000
 const BOX_LOG_LINE_MAX = 4096
 const BOX_LOG_BATCH_MAX = 500
+// Lines per /box-log page: the default and the most a request can ask for.
+const BOX_LOG_PAGE = 2000
 
 // The run/scene boundary events the D1 projections are derived from. Everything
 // else in the log (actions, assertions, …) is a fact for the live stream only —
@@ -328,17 +364,43 @@ export class PrCoordinator implements DurableObject {
       return Response.json({ ok: true, count: valid.length })
     }
 
+    if (url.pathname === '/report-ingest' && req.method === 'POST') {
+      const body = (await req.json()) as Partial<ReportEnvelope>
+      if (typeof body.stage !== 'string' || typeof body.inputHash !== 'string') {
+        return new Response('stage and inputHash required', { status: 400 })
+      }
+      const count = await ingestReports(this.env, body.stage, body.inputHash, body.reports ?? [])
+      return Response.json({ ok: true, count })
+    }
+
     if (url.pathname === '/box-log' && req.method === 'GET') {
+      // One page, never the whole table: box_log can hold far more than an
+      // object's memory. With sinceId, the lines after it, oldest first;
+      // without, the newest lines. x-box-log-last-id is the next sinceId.
       const boxId = url.searchParams.get('boxId')
-      const rows = (
-        boxId
-          ? this.sql.exec('SELECT box_id, ts, source, line FROM box_log WHERE box_id = ? ORDER BY id', boxId)
-          : this.sql.exec('SELECT box_id, ts, source, line FROM box_log ORDER BY id')
-      ).toArray() as Array<{ box_id: string; ts: number; source: string; line: string }>
+      const sinceParam = url.searchParams.get('sinceId')
+      const sinceId = sinceParam === null ? null : Number(sinceParam)
+      const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || BOX_LOG_PAGE, 1), BOX_LOG_PAGE)
+      const boxFilter = boxId ? 'AND box_id = ?' : ''
+      const boxArgs = boxId ? [boxId] : []
+      const cursor =
+        sinceId !== null && Number.isFinite(sinceId)
+          ? this.sql.exec(
+              `SELECT id, box_id, ts, source, line FROM box_log WHERE id > ? ${boxFilter} ORDER BY id LIMIT ?`,
+              sinceId, ...boxArgs, limit,
+            )
+          : this.sql.exec(
+              `SELECT * FROM (SELECT id, box_id, ts, source, line FROM box_log WHERE 1 ${boxFilter} ORDER BY id DESC LIMIT ?) ORDER BY id`,
+              ...boxArgs, limit,
+            )
+      const rows = cursor.toArray() as Array<{ id: number; box_id: string; ts: number; source: string; line: string }>
       const text = rows
         .map((r) => `${new Date(r.ts).toISOString()} ${r.box_id.slice(0, 8)} [${r.source}] ${r.line}\n`)
         .join('')
-      return new Response(text, { headers: { 'content-type': 'text/plain; charset=utf-8' } })
+      const lastId = rows.length > 0 ? rows[rows.length - 1]!.id : (sinceId ?? 0)
+      return new Response(text, {
+        headers: { 'content-type': 'text/plain; charset=utf-8', 'x-box-log-last-id': String(lastId) },
+      })
     }
 
     return new Response('Not Found', { status: 404 })
@@ -373,9 +435,45 @@ export class PrCoordinator implements DurableObject {
       ws.send(JSON.stringify({ kind: 'error', message: 'not json' }))
       return
     }
-    if ((parsed as { kind?: unknown })?.kind === 'log') {
-      const [role, boxId] = this.state.getTags(ws)
-      if (role === 'box' && boxId) this.appendBoxLog(boxId, (parsed as { lines?: unknown }).lines)
+    // Viewer sockets land in this handler too. Logs, reports, and events come
+    // from the box socket only.
+    const kind = (parsed as { kind?: unknown } | null)?.kind
+    const [role, boxId] = this.state.getTags(ws)
+    const fromBox = role === 'box' && !!boxId
+    if (kind === 'log') {
+      if (fromBox) this.appendBoxLog(boxId!, (parsed as { lines?: unknown }).lines)
+      return
+    }
+    if ((kind === 'report-raw' || kind === 'report') && !fromBox) {
+      ws.send(JSON.stringify({ kind: 'error', message: 'reports come from the box socket only' }))
+      return
+    }
+    if (kind === 'report-raw') {
+      // Raw stage output (#25): the worker parses it with the type's adapter and
+      // upserts the global overview_* tables, keyed by (name, hash) — no runId.
+      const r = parsed as Partial<RawReportEnvelope>
+      if (typeof r.name !== 'string' || typeof r.type !== 'string' || typeof r.inputHash !== 'string') {
+        ws.send(JSON.stringify({ kind: 'error', message: 'bad report-raw envelope' }))
+        return
+      }
+      const items = parseReport(r.type, typeof r.raw === 'string' ? r.raw : '', {
+        tool: r.tool,
+        root: r.root,
+        exitCode: r.exitCode,
+      })
+      const count = await ingestReports(this.env, r.name, r.inputHash, items)
+      ws.send(JSON.stringify({ kind: 'report-ack', stage: r.name, count }))
+      return
+    }
+    if (kind === 'report') {
+      // Pre-normalized stage output: stored directly (no adapter).
+      const r = parsed as Partial<ReportEnvelope>
+      if (typeof r.stage !== 'string' || typeof r.inputHash !== 'string') {
+        ws.send(JSON.stringify({ kind: 'error', message: 'bad report envelope' }))
+        return
+      }
+      const count = await ingestReports(this.env, r.stage, r.inputHash, r.reports ?? [])
+      ws.send(JSON.stringify({ kind: 'report-ack', stage: r.stage, count }))
       return
     }
     const envelope = parsed as Partial<EventsEnvelope>
@@ -383,13 +481,11 @@ export class PrCoordinator implements DurableObject {
       ws.send(JSON.stringify({ kind: 'error', message: 'unknown envelope' }))
       return
     }
-    // Viewer sockets land in this handler too. Only the box socket reports
-    // events, and only for runs dispatched to it: the projection writer
+    // Events only for runs dispatched to this box: the projection writer
     // updates D1 rows by run id alone, so an unchecked id would let one PR's
     // box settle another PR's run. The check must stay synchronous: an await
     // here lets the next batch overtake this one before the log insert.
-    const [role, boxId] = this.state.getTags(ws)
-    if (role !== 'box' || !boxId) {
+    if (!fromBox) {
       ws.send(JSON.stringify({ kind: 'error', message: 'events come from the box socket only' }))
       return
     }

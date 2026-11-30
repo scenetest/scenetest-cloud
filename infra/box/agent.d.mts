@@ -13,3 +13,21 @@ export function commandEnv(
   identity: RunAsUser | null,
   extra?: Record<string, string>,
 ): Record<string, string>
+export interface ShippedLine {
+  ts: number
+  source: string
+  line: string
+}
+export class LogShipper {
+  constructor(opts?: {
+    now?: () => number
+    bufferMax?: number
+    lineMax?: number
+    ratePerSec?: number
+    burst?: number
+    messageBytes?: number
+    batchMax?: number
+  })
+  ship(source: string, line: string): void
+  drain(): ShippedLine[][]
+}

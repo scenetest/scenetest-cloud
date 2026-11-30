@@ -39,11 +39,14 @@
 // SCENETEST_NO_POWEROFF=1 logs instead of powering off.
 
 import { spawn, execFileSync } from 'node:child_process'
-import { appendFileSync, chownSync, existsSync, mkdirSync, realpathSync } from 'node:fs'
+import { appendFileSync, chownSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { format } from 'node:util'
+import { gzipSync } from 'node:zlib'
+
+const AGENT_PATH = fileURLToPath(import.meta.url)
 
 // ---------- pure helpers (exported for tests) ---------------------------------
 
@@ -121,28 +124,87 @@ function lookupUser(name) {
 
 // ---------- log shipping ------------------------------------------------------
 
-const LOG_BUFFER_MAX = 5000
-const LOG_LINE_MAX = 4096
-const LOG_BATCH = 500
-const logBuffer = [] // { ts, source, line }, oldest first, until the channel takes them
-let droppedLines = 0
+// Holds log lines until the channel takes them, within bounds repo output
+// can't push past. Each shipped line is a row write in the PR's coordinator,
+// so repo output passes a token bucket (`ratePerSec` sustained, `burst` at
+// once); the agent's own lines skip it, so a flood can't hide the agent's
+// errors. Lines over the limit stay in the journal only. drain() splits the
+// buffer into channel messages of at most `messageBytes` of lines each.
+export class LogShipper {
+  constructor({
+    now = Date.now,
+    bufferMax = 5000,
+    lineMax = 4096,
+    ratePerSec = 200,
+    burst = 2000,
+    messageBytes = 256 * 1024,
+    batchMax = 500,
+  } = {}) {
+    Object.assign(this, { now, bufferMax, lineMax, ratePerSec, burst, messageBytes, batchMax })
+    this.buffer = [] // { ts, source, line }, oldest first
+    this.tokens = burst
+    this.refilledAt = now()
+    this.overRate = 0
+    this.overflowed = 0
+  }
+
+  ship(source, line) {
+    const ts = this.now()
+    if (source !== 'agent') {
+      this.tokens = Math.min(this.burst, this.tokens + ((ts - this.refilledAt) / 1000) * this.ratePerSec)
+      this.refilledAt = ts
+      if (this.tokens < 1) {
+        this.overRate++
+        return
+      }
+      this.tokens--
+    }
+    if (this.buffer.length >= this.bufferMax) {
+      this.buffer.shift()
+      this.overflowed++
+    }
+    const clamped = line.length > this.lineMax ? `${line.slice(0, this.lineMax)}…` : line
+    this.buffer.push({ ts, source, line: clamped })
+  }
+
+  // Empties the buffer into batches of lines, one channel message each.
+  drain() {
+    const ts = this.now()
+    if (this.overRate > 0) {
+      this.buffer.unshift({ ts, source: 'agent', line: `log rate limit: ${this.overRate} line(s) not shipped; the box's journal has them` })
+      this.overRate = 0
+    }
+    if (this.overflowed > 0) {
+      this.buffer.unshift({ ts, source: 'agent', line: `log buffer full: dropped ${this.overflowed} older line(s)` })
+      this.overflowed = 0
+    }
+    const batches = []
+    while (this.buffer.length > 0) {
+      const batch = []
+      let bytes = 0
+      while (this.buffer.length > 0 && batch.length < this.batchMax) {
+        const next = this.buffer[0]
+        // JSON escaping can grow a line; 2x plus the envelope keys bounds it.
+        const size = 2 * Buffer.byteLength(next.line) + Buffer.byteLength(next.source) + 64
+        if (batch.length > 0 && bytes + size > this.messageBytes) break
+        batch.push(this.buffer.shift())
+        bytes += size
+      }
+      batches.push(batch)
+    }
+    return batches
+  }
+}
+
+const shipper = new LogShipper()
 
 function shipLine(source, line) {
-  if (logBuffer.length >= LOG_BUFFER_MAX) {
-    logBuffer.shift()
-    droppedLines++
-  }
-  const clamped = line.length > LOG_LINE_MAX ? `${line.slice(0, LOG_LINE_MAX)}…` : line
-  logBuffer.push({ ts: Date.now(), source, line: clamped })
+  shipper.ship(source, line)
 }
 
 function flushLog() {
   if (ws?.readyState !== WebSocket.OPEN) return
-  if (droppedLines > 0) {
-    logBuffer.unshift({ ts: Date.now(), source: 'agent', line: `log buffer full: dropped ${droppedLines} older line(s)` })
-    droppedLines = 0
-  }
-  while (logBuffer.length > 0) ws.send(JSON.stringify({ kind: 'log', lines: logBuffer.splice(0, LOG_BATCH) }))
+  for (const lines of shipper.drain()) ws.send(JSON.stringify({ kind: 'log', lines }))
 }
 
 const log = (...args) => {
@@ -208,15 +270,51 @@ function boxEnv() {
 // Run a repo command to completion as the run user, shipping its output.
 // Resolves on the process's exit, not on its output closing: a stage that
 // starts a background server leaves the pipes open for the box's lifetime.
-function runRepo(file, args, { source, ...opts } = {}) {
+function runRepo(file, args, { source, env, ...opts } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(file, args, { stdio: ['ignore', 'pipe', 'pipe'], ...asRunUser(), ...opts })
+    const child = spawn(file, args, { stdio: ['ignore', 'pipe', 'pipe'], ...asRunUser(env), ...opts })
     pipeLines(child.stdout, process.stdout, source ?? file)
     pipeLines(child.stderr, process.stderr, source ?? file)
     child.on('error', reject)
     child.on('exit', (code, signal) => {
       if (code === 0) resolve()
       else reject(new Error(`${source ?? file} exited ${signal ?? code}`))
+    })
+  })
+}
+
+// Run a repo command as the run user and collect its stdout (up to maxBytes;
+// the rest is dropped) and exit code. stderr is shipped like runRepo's
+// output. Settles once the process has exited and its stdout has ended, or
+// 5 s after exit if a background child still holds stdout open.
+function captureRepo(file, args, { source, maxBytes = 32 * 1024 * 1024, ...opts } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(file, args, { stdio: ['ignore', 'pipe', 'pipe'], ...asRunUser(), ...opts })
+    const chunks = []
+    let bytes = 0
+    let exitCode = null
+    let ended = false
+    let settled = false
+    const settle = () => {
+      if (settled) return
+      settled = true
+      resolve({ stdout: Buffer.concat(chunks).toString('utf8'), code: exitCode })
+    }
+    child.stdout.on('data', (c) => {
+      if (bytes + c.length > maxBytes) return
+      chunks.push(c)
+      bytes += c.length
+    })
+    child.stdout.on('end', () => {
+      ended = true
+      if (exitCode !== null) settle()
+    })
+    pipeLines(child.stderr, process.stderr, source ?? file)
+    child.on('error', reject)
+    child.on('exit', (code, signal) => {
+      exitCode = code ?? (signal ? 1 : 0)
+      if (ended) settle()
+      else setTimeout(settle, 5000)
     })
   })
 }
@@ -237,6 +335,7 @@ function blockMetadata() {
 
 let ws = null
 let currentScenes = null // from the latest pipeline update
+let currentVector = {} // stage -> input_hash, from the latest pipeline update (#25)
 const seqByRun = new Map()
 const runEndByRun = new Map() // runId -> run:end payload (settles the verdict)
 
@@ -283,6 +382,7 @@ async function checkoutSha(repoDir, sha) {
 async function applyUpdate(update, repoDir) {
   const { headSha, vector, stages, scenes } = update ?? {}
   if (typeof scenes === 'string') currentScenes = scenes
+  if (vector && typeof vector === 'object') currentVector = vector
   if (!Array.isArray(stages)) return
   log(`update: ${stages.length} stage(s) at ${headSha}`)
   let current = 'checkout'
@@ -295,7 +395,19 @@ async function applyUpdate(update, repoDir) {
       current = stage.name
       if (!stage.run) continue
       log(`stage ${stage.name}: ${stage.run}`)
-      await runRepo('bash', ['-c', stage.run], { cwd: repoDir, source: `stage:${stage.name}` })
+      // The stage owns whether it emits reports (#25): static-analysis stages
+      // (lint/typecheck/bundle) POST report items to SCENETEST_REPORT_URL, the
+      // agent's local /reports ingest, which tags them with the ambient stage
+      // and its input hash (currentVector) and relays them upstream.
+      await runRepo('bash', ['-c', stage.run], {
+        cwd: repoDir,
+        source: `stage:${stage.name}`,
+        env: {
+          SCENETEST_STAGE: stage.name,
+          SCENETEST_STAGE_HASH: (vector ?? {})[stage.name] ?? '',
+          SCENETEST_REPORT_URL: `http://127.0.0.1:${LOCAL_PORT}/reports/${encodeURIComponent(stage.name)}`,
+        },
+      })
     }
     await fetch(`${INGEST_URL}/api/boxes/${BOX_ID}/ready`, {
       method: 'POST',
@@ -303,6 +415,12 @@ async function applyUpdate(update, repoDir) {
       body: JSON.stringify({ ok: true, realized: vector ?? null, head_sha: headSha ?? null }),
     })
     log('update complete; reported ready')
+    // Static-analysis reports (#25) run after the box is ready — best-effort, so
+    // a report failure never blocks runs. Each ships its raw output up; the
+    // worker parses it. Only cache-miss reports are sent (the worker filtered).
+    if (Array.isArray(update?.reports)) {
+      for (const r of update.reports) await runReport(r, repoDir)
+    }
   } catch (err) {
     log(`update failed at stage '${current}': ${err.message}`)
     await fetch(`${INGEST_URL}/api/boxes/${BOX_ID}/ready`, {
@@ -342,36 +460,205 @@ function relayEvents(runId, events) {
   return false
 }
 
+// Relay a stage's report batch upstream (#25). Stage-scoped, not run-scoped:
+// keyed by the stage's input hash from the agent's own vector. Never take a
+// hash from the request: the overview_* tables are global and keyed only by
+// (stage, hash), so a chosen hash would let one repo's stage write reports
+// another repo's PR page shows. A stage outside the vector relays nothing.
+function relayReport(stage, reports) {
+  const inputHash = currentVector[stage] ?? ''
+  appendFileSync(join(WORK_DIR, `reports.jsonl`), JSON.stringify({ stage, inputHash, reports }) + '\n')
+  if (ws?.readyState === WebSocket.OPEN && inputHash) {
+    ws.send(JSON.stringify({ kind: 'report', stage, inputHash, reports }))
+    return true
+  }
+  return false
+}
+
+// Ship a report's raw output up the channel (#25). The worker parses it with
+// the type's adapter — the box stays format-agnostic. `root` lets the worker
+// relativize file paths so an issue's identity is stable across base/head.
+function relayReportRaw(name, type, inputHash, raw, root, tool, exitCode) {
+  appendFileSync(join(WORK_DIR, `reports.jsonl`), JSON.stringify({ name, type, inputHash, exitCode }) + '\n')
+  if (ws?.readyState === WebSocket.OPEN && inputHash) {
+    ws.send(JSON.stringify({ kind: 'report-raw', name, type, inputHash, raw, root, tool, exitCode }))
+    return true
+  }
+  return false
+}
+
+// Run one report from the update's plan. Builtin `loc` is pure IO (walk +
+// count); tool reports run their command and capture stdout. Either way the
+// agent only collects raw output and relays it — the worker owns parsing.
+async function runReport(item, cwd) {
+  if (!item || typeof item.name !== 'string' || typeof item.inputHash !== 'string') return
+  const source = `report:${item.name}`
+  try {
+    if (item.type === 'loc' || item.type === 'bundle') {
+      // The builtin collectors read files the repo's stages built, so they run
+      // as the run user too (agent.mjs --collect), never in the root agent.
+      const spec = item.type === 'loc'
+        ? { type: 'loc', cwd, watch: item.watch ?? [], exclude: item.exclude ?? [] }
+        : { type: 'bundle', cwd, dist: item.dist || 'dist' }
+      const { stdout, code } = await captureRepo(process.execPath, [AGENT_PATH, '--collect', JSON.stringify(spec)], { cwd, source })
+      if (code !== 0) throw new Error(`collector exited ${code}`)
+      relayReportRaw(item.name, item.type, item.inputHash, stdout, cwd, undefined, 0)
+      return
+    }
+    if (typeof item.run !== 'string') return
+    // Linters exit non-zero when they find problems — that's not a failure,
+    // the findings are on stdout. Capture them and pass the code along.
+    const { stdout, code } = await captureRepo('bash', ['-c', item.run], { cwd, source })
+    relayReportRaw(item.name, item.type, item.inputHash, stdout, cwd, item.tool, code)
+  } catch (err) {
+    log(`report ${item.name} failed: ${err.message}`)
+  }
+}
+
+// `node agent.mjs --collect <spec>`: run one builtin collector and print its
+// JSON. runReport starts this as the run user.
+function runCollector(spec) {
+  const out = spec.type === 'loc'
+    ? collectLoc(spec.cwd, spec.watch, spec.exclude)
+    : collectBundle(spec.cwd, spec.dist)
+  process.stdout.write(JSON.stringify(out))
+}
+
+// Minimal glob match, mirroring the worker's globToRegExp: '**' crosses
+// directories, '*' stays in a segment. Kept tiny and dependency-free.
+function globToRe(glob) {
+  let out = '^'
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i]
+    if (c === '*') {
+      if (glob[i + 1] === '*') {
+        out += '.*'
+        i++
+        if (glob[i + 1] === '/') i++
+        if (glob[i] === '/') out += '/?'
+      } else out += '[^/]*'
+    } else if ('\\^$.|?+()[]{}'.includes(c)) out += '\\' + c
+    else out += c
+  }
+  return new RegExp(out + '$')
+}
+
+// Walk `cwd`, count lines of every file matching a `watch` glob and no `exclude`
+// glob. Skips the usual heavy dirs so a repo's node_modules never gets counted.
+function collectLoc(cwd, watch, exclude) {
+  const inc = watch.map(globToRe)
+  const exc = exclude.map(globToRe)
+  const files = []
+  const skip = new Set(['node_modules', '.git', 'dist', 'build', '.next', 'coverage'])
+  const walk = (dir) => {
+    let entries
+    try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return }
+    for (const e of entries) {
+      if (e.name.startsWith('.') && e.name !== '.') {
+        if (skip.has(e.name)) continue
+      }
+      const abs = join(dir, e.name)
+      if (e.isDirectory()) {
+        if (skip.has(e.name)) continue
+        walk(abs)
+        continue
+      }
+      if (!e.isFile()) continue
+      const rel = relative(cwd, abs)
+      if (!inc.some((g) => g.test(rel))) continue
+      if (exc.some((g) => g.test(rel))) continue
+      try {
+        const text = readFileSync(abs, 'utf8')
+        const lines = text.length === 0 ? 0 : text.split('\n').length - (text.endsWith('\n') ? 1 : 0)
+        files.push({ path: rel, lines })
+      } catch { /* unreadable/binary — skip */ }
+    }
+  }
+  walk(cwd)
+  return { files }
+}
+
+// Measure the eager-load JS of a built dist dir: the entry chunk plus every
+// modulepreload chunk listed in index.html (what a first paint downloads), each
+// with raw + gzipped size. Classify index vs vendor chunks and strip Vite's
+// 8-char content hash for a stable logical name. Mirrors the reference CI's
+// measure(); the worker's bundle adapter turns this into metrics.
+function collectBundle(cwd, dist) {
+  const dir = join(cwd, dist)
+  let html
+  try { html = readFileSync(join(dir, 'index.html'), 'utf8') } catch { return { eagerRaw: 0, eagerGz: 0, chunks: [] } }
+  const refs = [...new Set([...html.matchAll(/assets\/[A-Za-z0-9._-]+\.js/g)].map((m) => m[0]))]
+  let eagerRaw = 0
+  let eagerGz = 0
+  const chunks = []
+  for (const rel of refs) {
+    let buf
+    try { buf = readFileSync(join(dir, rel)) } catch { continue }
+    const raw = buf.length
+    const gz = gzipSync(buf).length
+    eagerRaw += raw
+    eagerGz += gz
+    const name = rel.slice('assets/'.length)
+    if (name.includes('-vendor-')) {
+      chunks.push({ logical: name.replace(/-[A-Za-z0-9_-]{8}\.js$/, ''), kind: 'vendor', raw, gz })
+    } else if (name.startsWith('index-')) {
+      chunks.push({ logical: 'index', kind: 'index', raw, gz })
+    } else {
+      chunks.push({ logical: name.replace(/-[A-Za-z0-9_-]{8}\.js$/, ''), kind: 'other', raw, gz })
+    }
+  }
+  return { eagerRaw, eagerGz, chunks }
+}
+
 // Local ingest: same body shape as the cloud's POST /api/events/:runId, so
 // the scenes CLI on this box reports as if to the dev middleware. Events the
 // caller didn't number get box-assigned sequence numbers.
 function startLocalIngest() {
   const server = createServer((req, res) => {
-    const m = /^\/events\/([^/]+)$/.exec(req.url ?? '')
-    if (req.method !== 'POST' || !m) {
+    const eventsMatch = /^\/events\/([^/]+)$/.exec(req.url ?? '')
+    const reportsMatch = /^\/reports\/([^/]+)$/.exec(req.url ?? '')
+    if (req.method !== 'POST' || (!eventsMatch && !reportsMatch)) {
       res.writeHead(404).end()
       return
     }
-    let runId
+    // A malformed %-escape throws, and a throw here would take the agent down.
+    let key
     try {
-      runId = decodeURIComponent(m[1])
+      key = decodeURIComponent((eventsMatch ?? reportsMatch)[1])
     } catch {
-      runId = null
+      key = null
     }
-    if (!isSafeRunId(runId)) {
-      res.writeHead(400).end('bad run id')
+    if (eventsMatch ? !isSafeRunId(key) : key === null) {
+      res.writeHead(400).end(eventsMatch ? 'bad run id' : 'bad stage')
       return
     }
     let body = ''
     req.on('data', (c) => { body += c })
     req.on('end', () => {
-      let events
+      let parsed
       try {
-        events = JSON.parse(body).events
+        parsed = JSON.parse(body)
       } catch {
         res.writeHead(400).end('bad json')
         return
       }
+      // Static-analysis report batch from a build stage (#25): POST /reports/:stage
+      // with { reports: ReportItem[] }. The agent tags it with the stage's input
+      // hash from the latest update vector and relays it upstream.
+      if (reportsMatch) {
+        const stage = key
+        const reports = parsed.reports
+        if (!Array.isArray(reports) || reports.length === 0) {
+          res.writeHead(400).end('no reports')
+          return
+        }
+        const sent = relayReport(stage, reports)
+        res.writeHead(202, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, relayed: sent, count: reports.length }))
+        return
+      }
+      const runId = key
+      const events = parsed.events
       if (!Array.isArray(events) || events.length === 0) {
         res.writeHead(400).end('no events')
         return
@@ -524,4 +811,7 @@ function main() {
 }
 
 // Imported by unit tests for the helpers above; only `node agent.mjs` boots.
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) main()
+if (process.argv[1] && realpathSync(process.argv[1]) === AGENT_PATH) {
+  if (process.argv[2] === '--collect') runCollector(JSON.parse(process.argv[3]))
+  else main()
+}

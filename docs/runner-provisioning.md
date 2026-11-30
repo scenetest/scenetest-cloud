@@ -105,21 +105,32 @@ The agent ships its own log lines, the output of every repo command (git,
 each stage, each scenes batch), and the journal of the units in
 `SCENETEST_LOG_UNITS` (the image sets `scenetest-docker.service`) up the
 channel as `{ kind: 'log', lines }`. Lines wait in the agent until the
-channel is connected, so a clone that fails at boot still arrives. The PR
-coordinator keeps the newest 50,000 lines per PR in its SQLite (`box_log`),
-outside the event log. Signed-in users read them as plain text:
+channel is connected, so a clone that fails at boot still arrives. Repo
+output ships at up to 200 lines per second, in bursts of up to 2,000; the
+rest stays in the box's journal, and the log says how many lines were held
+back. The agent's own lines are never held back. Each channel message
+carries at most 256 KB of lines. The PR coordinator keeps the newest 50,000
+lines per PR in its SQLite (`box_log`), outside the event log. Signed-in
+users read them as plain text, a page at a time:
 
 ```
-GET /api/cloud/repos/:owner/:name/pr/:number/box-log[?box=<boxId>]
+GET /api/cloud/repos/:owner/:name/pr/:number/box-log[?box=<boxId>&since=<id>&limit=<n>]
 ```
+
+Without `since`, a page is the newest lines; with it, the lines after that
+id. `limit` defaults to and caps at 2,000. The `x-box-log-last-id` response
+header is the `since` for the next page.
 
 Each line reads `<time> <box id prefix> [<source>] <text>`, where source is
 `agent`, `git`, `stage:<name>`, `scenes:<runId>` or `unit:<unit>`. Log
 traffic doesn't count as activity, so a chatty background server can't hold
 off the idle teardown.
 
-Stages and scenes batches run as child processes the agent awaits, one
-queued update or dispatch at a time, in arrival order. The agent keeps
+Stages, report commands and scenes batches run as child processes, as
+`scenetest-run`, one queued update or dispatch at a time, in arrival order.
+The builtin `loc` and `bundle` reports read files the stages built, so they
+run as `scenetest-run` too (`agent.mjs --collect`), never inside the root
+agent. The agent keeps
 serving its local ingest and channel while a stage runs.
 
 ### Project hooks
@@ -131,6 +142,20 @@ checks out the sha, runs them in order, and reports the realized stage
 vector through `/api/boxes/:boxId/ready` (a failed stage retires the box).
 Repos without a pipeline file get the coarse default, which runs
 `scenetest/box-setup.sh` if present — the legacy hook keeps working.
+
+The `update` also carries the **report plan** (#25): the cache-miss subset of
+the pipeline's `reports`, each resolved to its input hash. After reporting
+ready, the agent runs each one — built-in `loc` walks the watched files and
+counts lines; a tool report (`lint`) runs its command and captures stdout —
+and ships the raw output up its channel as `{kind:'report-raw', name, type,
+inputHash, raw, root}`. The worker parses `raw` with the type's adapter and
+upserts the `overview_*` tables, keyed by `(name, input_hash)` so identical
+inputs share one report across runs and PRs. The box stays format-agnostic:
+scenetest-cloud owns the parsers, so a parser fix never re-bakes the image.
+Reports are best-effort — a failed report never blocks runs. (A stage may also
+emit pre-normalized items directly to the agent's local `/reports/:stage`
+ingest, relayed as `{kind:'report', …}`; the plan-driven path above is the
+norm.) See architecture.md, "The build pipeline".
 
 Scene batches run the pipeline file's top-level `scenes` command (default:
 the legacy `bash scenetest/box-run.sh` hook), delivered to the agent with
