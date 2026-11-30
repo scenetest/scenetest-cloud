@@ -49,7 +49,8 @@ one repo-side contract; editing it re-runs the pipeline like any other edit
 to this file. When omitted it falls back to the legacy hook,
 `bash scenetest/box-run.sh`.
 
-The box runs this command at the repo root and sets these for it:
+The box runs this command at the repo root as the `scenetest-run` user. Its
+environment is the stage environment (below) plus these:
 
 | Variable | Meaning |
 |---|---|
@@ -154,10 +155,14 @@ files under `supabase/`; `*.md` matches `README.md` but **not**
 4. **Editing `pipeline.json` re-runs every stage.** The file is one of its
    own inputs. This is also the lever: pushing a whitespace change to it is
    a full rebuild on demand.
-5. **The machine itself is not yours to define (yet).** Node, pnpm, docker,
-   the supabase CLI, and Playwright system libraries are preinstalled in the
-   box image. Need an extra apt package today? Install it in a `run` line.
-   When that's too slow, the `toolchain` field is the planned fix.
+5. **The machine itself is not yours to define (yet).** Node, pnpm, the
+   supabase CLI, and Playwright system libraries are preinstalled in the
+   box image. Commands run without root, so `apt-get install` and
+   `playwright install --with-deps` fail. Docker is the run user's
+   rootless daemon (`DOCKER_HOST` points at it), so `docker compose` and
+   `supabase start` work; a container's root is not the box's root
+   ([threat-model.md](./threat-model.md)). The `toolchain` field is the
+   planned way to ask for more.
 6. **No file = everything coarse.** Without `pipeline.json`, every push
    rebuilds the whole box (running `scenetest/box-setup.sh` if present).
    Correct, just slower — adding the file is pure optimization.
@@ -165,7 +170,17 @@ files under `supabase/`; `*.md` matches `README.md` but **not**
 What stages can rely on: repo checked out at the PR's head commit (cwd =
 repo root, public repos only for now), previous stages' effects present
 (warm box) or freshly re-run, and a non-zero exit failing the box — the
-next push provisions a fresh one. Scene batches arrive separately after
+next push provisions a fresh one. Stages run as the unprivileged
+`scenetest-run` user, which owns the checkout and has its own `HOME`. Their
+environment is exactly `PATH`, `HOME`, `USER`, `LOGNAME`, `DOCKER_HOST`,
+`SCENETEST_BOX_ID`, `SCENETEST_REPO`, `SCENETEST_HEAD_SHA` (the sha the
+checkout is at), `SCENETEST_BASE_SHA`, `SCENETEST_BASE_REF`,
+`SCENETEST_STAGE`, `SCENETEST_STAGE_HASH`, `SCENETEST_REPORT_URL` (the
+stage's report endpoint), and `LANG`, `LC_ALL`, `TZ`, `TERM` when the box
+sets them; nothing else is passed in. Report commands run the same way.
+Ports you serve on are reachable on the box only: it accepts no inbound
+connections, so point your scenes at `localhost`.
+PRs from forks don't run at all. Scene batches arrive separately after
 the pipeline is ready, via the top-level `scenes` command above (the box
 sets `SCENETEST_REPORT_URL` so the CLI streams results back).
 

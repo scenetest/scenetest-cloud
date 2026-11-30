@@ -47,6 +47,9 @@ import { parseReport } from '../report-adapters.ts'
 //                { kind: 'dispatch', run }              (a RunSpec batch)
 //                { kind: 'update', update }             (checkout + run
 //                  pipeline stages: { headSha, vector, stages: [{name,run}] })
+//   box → cloud: { kind: 'log', lines: [{ ts, source, line }] } — the agent's
+//                  own log, repo command output, and unit journals; stored in
+//                  box_log, never in the event log
 //
 // Viewer-channel wire format (WS, cookie-authed at the worker edge):
 //   cloud → viewer: { kind: 'event', id, runId, seq, payload }
@@ -76,6 +79,7 @@ import { parseReport } from '../report-adapters.ts'
 //   POST /idle-check                       — run the idle-alarm logic now (test hook)
 //   POST /ingest/:runId                    — { events } → ingestAndFanout
 //   POST /report-ingest                    — { stage, inputHash, reports } → overview_*
+//   GET  /box-log?boxId=&sinceId=&limit=   — a page of the boxes' shipped log as text
 
 interface EventsEnvelope {
   kind: 'events'
@@ -120,6 +124,13 @@ const REPLAY_PAGE = 1000
 // alarm knows what to retire (the DO can't read its own name).
 const BOX_ID_KEY = 'boxId'
 const IDLE_DEFAULT_MINUTES = 5
+// Shipped box-log lines kept per PR object (oldest pruned first), and the
+// per-line and per-message bounds the agent also applies.
+const BOX_LOG_KEEP = 50_000
+const BOX_LOG_LINE_MAX = 4096
+const BOX_LOG_BATCH_MAX = 500
+// Lines per /box-log page: the default and the most a request can ask for.
+const BOX_LOG_PAGE = 2000
 
 // The run/scene boundary events the D1 projections are derived from. Everything
 // else in the log (actions, assertions, …) is a fact for the live stream only —
@@ -203,6 +214,23 @@ export class PrCoordinator implements DurableObject {
          payload TEXT    NOT NULL,
          ts      INTEGER NOT NULL,
          UNIQUE (run_id, seq)
+       )`,
+    )
+    this.sql.exec(
+      `CREATE TABLE IF NOT EXISTS box_log (
+         id     INTEGER PRIMARY KEY AUTOINCREMENT,
+         box_id TEXT    NOT NULL,
+         ts     INTEGER NOT NULL,
+         source TEXT    NOT NULL,
+         line   TEXT    NOT NULL
+       )`,
+    )
+    // Which box each run was dispatched to. A box may report events only for
+    // runs in this table; /dispatch is the only writer.
+    this.sql.exec(
+      `CREATE TABLE IF NOT EXISTS box_runs (
+         run_id TEXT PRIMARY KEY,
+         box_id TEXT NOT NULL
        )`,
     )
   }
@@ -290,7 +318,15 @@ export class PrCoordinator implements DurableObject {
     }
 
     if (url.pathname === '/dispatch' && req.method === 'POST') {
-      const { run } = (await req.json()) as { run: unknown }
+      const { run } = (await req.json()) as { run: { runId?: unknown; boxId?: unknown } }
+      if (typeof run?.runId !== 'string' || typeof run.boxId !== 'string') {
+        return new Response('run.runId and run.boxId required', { status: 400 })
+      }
+      this.sql.exec(
+        'INSERT OR REPLACE INTO box_runs (run_id, box_id) VALUES (?, ?)',
+        run.runId,
+        run.boxId,
+      )
       const delivered = await this.sendOrQueue({ kind: 'dispatch', run })
       return Response.json({ delivered })
     }
@@ -337,7 +373,57 @@ export class PrCoordinator implements DurableObject {
       return Response.json({ ok: true, count })
     }
 
+    if (url.pathname === '/box-log' && req.method === 'GET') {
+      // One page, never the whole table: box_log can hold far more than an
+      // object's memory. With sinceId, the lines after it, oldest first;
+      // without, the newest lines. x-box-log-last-id is the next sinceId.
+      const boxId = url.searchParams.get('boxId')
+      const sinceParam = url.searchParams.get('sinceId')
+      const sinceId = sinceParam === null ? null : Number(sinceParam)
+      const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || BOX_LOG_PAGE, 1), BOX_LOG_PAGE)
+      const boxFilter = boxId ? 'AND box_id = ?' : ''
+      const boxArgs = boxId ? [boxId] : []
+      const cursor =
+        sinceId !== null && Number.isFinite(sinceId)
+          ? this.sql.exec(
+              `SELECT id, box_id, ts, source, line FROM box_log WHERE id > ? ${boxFilter} ORDER BY id LIMIT ?`,
+              sinceId, ...boxArgs, limit,
+            )
+          : this.sql.exec(
+              `SELECT * FROM (SELECT id, box_id, ts, source, line FROM box_log WHERE 1 ${boxFilter} ORDER BY id DESC LIMIT ?) ORDER BY id`,
+              ...boxArgs, limit,
+            )
+      const rows = cursor.toArray() as Array<{ id: number; box_id: string; ts: number; source: string; line: string }>
+      const text = rows
+        .map((r) => `${new Date(r.ts).toISOString()} ${r.box_id.slice(0, 8)} [${r.source}] ${r.line}\n`)
+        .join('')
+      const lastId = rows.length > 0 ? rows[rows.length - 1]!.id : (sinceId ?? 0)
+      return new Response(text, {
+        headers: { 'content-type': 'text/plain; charset=utf-8', 'x-box-log-last-id': String(lastId) },
+      })
+    }
+
     return new Response('Not Found', { status: 404 })
+  }
+
+  // Log lines are not activity: a stage's background server can print for
+  // the box's whole life, and counting that would keep an idle box forever.
+  private appendBoxLog(boxId: string, lines: unknown): void {
+    if (!Array.isArray(lines)) return
+    for (const l of lines.slice(0, BOX_LOG_BATCH_MAX) as Array<Record<string, unknown>>) {
+      if (typeof l?.line !== 'string') continue
+      this.sql.exec(
+        'INSERT INTO box_log (box_id, ts, source, line) VALUES (?, ?, ?, ?)',
+        boxId,
+        typeof l.ts === 'number' ? l.ts : Date.now(),
+        typeof l.source === 'string' ? l.source.slice(0, 64) : 'box',
+        l.line.slice(0, BOX_LOG_LINE_MAX),
+      )
+    }
+    this.sql.exec(
+      'DELETE FROM box_log WHERE id <= (SELECT MAX(id) FROM box_log) - ?',
+      BOX_LOG_KEEP,
+    )
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -349,7 +435,19 @@ export class PrCoordinator implements DurableObject {
       ws.send(JSON.stringify({ kind: 'error', message: 'not json' }))
       return
     }
-    const kind = (parsed as { kind?: unknown }).kind
+    // Viewer sockets land in this handler too. Logs, reports, and events come
+    // from the box socket only.
+    const kind = (parsed as { kind?: unknown } | null)?.kind
+    const [role, boxId] = this.state.getTags(ws)
+    const fromBox = role === 'box' && !!boxId
+    if (kind === 'log') {
+      if (fromBox) this.appendBoxLog(boxId!, (parsed as { lines?: unknown }).lines)
+      return
+    }
+    if ((kind === 'report-raw' || kind === 'report') && !fromBox) {
+      ws.send(JSON.stringify({ kind: 'error', message: 'reports come from the box socket only' }))
+      return
+    }
     if (kind === 'report-raw') {
       // Raw stage output (#25): the worker parses it with the type's adapter and
       // upserts the global overview_* tables, keyed by (name, hash) — no runId.
@@ -381,6 +479,21 @@ export class PrCoordinator implements DurableObject {
     const envelope = parsed as Partial<EventsEnvelope>
     if (envelope.kind !== 'events' || typeof envelope.runId !== 'string' || !Array.isArray(envelope.events)) {
       ws.send(JSON.stringify({ kind: 'error', message: 'unknown envelope' }))
+      return
+    }
+    // Events only for runs dispatched to this box: the projection writer
+    // updates D1 rows by run id alone, so an unchecked id would let one PR's
+    // box settle another PR's run. The check must stay synchronous: an await
+    // here lets the next batch overtake this one before the log insert.
+    if (!fromBox) {
+      ws.send(JSON.stringify({ kind: 'error', message: 'events come from the box socket only' }))
+      return
+    }
+    const owned = this.sql
+      .exec('SELECT 1 FROM box_runs WHERE run_id = ? AND box_id = ?', envelope.runId, boxId)
+      .toArray().length > 0
+    if (!owned) {
+      ws.send(JSON.stringify({ kind: 'error', message: `run ${envelope.runId} is not on box ${boxId}` }))
       return
     }
     const events = envelope.events.filter(

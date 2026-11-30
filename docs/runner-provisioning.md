@@ -11,7 +11,8 @@ Background in [architecture.md](./architecture.md); setup steps in
 1. GitHub POSTs a `pull_request` event to `/webhook/github`
    (`src/worker/routes/webhook-github.ts`). The handler verifies the HMAC
    signature, drops duplicate deliveries (`webhook_deliveries` table), checks
-   the repo against `watched_repo`, and upserts `prs`.
+   the repo against `watched_repo`, ignores PRs whose head lives in a fork
+   (`ignored:fork-pr`), and upserts `prs`.
 2. For `opened` / `synchronize` / `reopened`, `createRun()`
    (`src/worker/runner/create-run.ts`) calls `ensureBox()`, which computes
    the push's stage vector from the repo's pipeline file and git tree
@@ -29,8 +30,11 @@ Background in [architecture.md](./architecture.md); setup steps in
    itself is dispatched through the PR's Durable Object
    (`src/worker/do/pr-coordinator.ts`) — queued until the box connects.
 4. On the box, the image's `scenetest-runner` service runs the agent
-   (`infra/box/agent.mjs`): it reads `/etc/scenetest/run.env`, clones the
-   repo at `SCENETEST_HEAD_SHA`, and connects out to the box channel. The
+   (`infra/box/agent.mjs`) as root: it reads `/etc/scenetest/run.env`,
+   blocks the metadata endpoint for the `scenetest-run` user, clones the
+   repo at `SCENETEST_HEAD_SHA` as that user, and connects out to the box
+   channel. Every repo command runs as `scenetest-run` with an allowlisted
+   environment ([threat-model.md](./threat-model.md)). The
    queued pipeline `update` arrives first (FIFO) and the agent runs its
    stages — app, database, seeds, the same code path as a developer's
    laptop — then reports the realized vector via
@@ -68,7 +72,9 @@ agent source — and looks it up in the global `stage_cache` table.
 - **Hit:** boxes provision from the cached snapshot immediately.
 - **Miss** (first run ever, or any input changed): the worker boots a
   builder droplet from stock `ubuntu-24-04-x64` whose cloud-init installs
-  the toolchain — node + pnpm, git, docker, the supabase CLI, Playwright
+  the toolchain — node + pnpm, git, Docker from Docker's apt repo (run
+  rootless, as the `scenetest-docker` unit for `scenetest-run`), the
+  supabase CLI, Playwright
   *system* deps (browsers are version-coupled to the project's playwright,
   so the project installs its own at box-setup time) — bakes in the agent
   and its systemd unit, neutralizes machine identity, and powers off.
@@ -88,8 +94,44 @@ the image: `run.env` doesn't exist yet, so an enabled unit would crash-loop
 at first boot. Provision-time `user_data` (written by
 `src/worker/runner/digitalocean.ts`) creates `run.env` and starts it.
 
-Nothing else crosses the boundary: no SSH keys are attached, the box only
-ever connects outbound, and the bearer token it holds dies with the box.
+Nothing else crosses the boundary: the image has no sshd, ufw drops all
+unsolicited inbound traffic, the box only ever connects outbound, and the
+bearer token it holds dies with the box. Debugging a box means reading what
+it reports; there is no way in.
+
+### The box log
+
+The agent ships its own log lines, the output of every repo command (git,
+each stage, each scenes batch), and the journal of the units in
+`SCENETEST_LOG_UNITS` (the image sets `scenetest-docker.service`) up the
+channel as `{ kind: 'log', lines }`. Lines wait in the agent until the
+channel is connected, so a clone that fails at boot still arrives. Repo
+output ships at up to 200 lines per second, in bursts of up to 2,000; the
+rest stays in the box's journal, and the log says how many lines were held
+back. The agent's own lines are never held back. Each channel message
+carries at most 256 KB of lines. The PR coordinator keeps the newest 50,000
+lines per PR in its SQLite (`box_log`), outside the event log. Signed-in
+users read them as plain text, a page at a time:
+
+```
+GET /api/cloud/repos/:owner/:name/pr/:number/box-log[?box=<boxId>&since=<id>&limit=<n>]
+```
+
+Without `since`, a page is the newest lines; with it, the lines after that
+id. `limit` defaults to and caps at 2,000. The `x-box-log-last-id` response
+header is the `since` for the next page.
+
+Each line reads `<time> <box id prefix> [<source>] <text>`, where source is
+`agent`, `git`, `stage:<name>`, `scenes:<runId>` or `unit:<unit>`. Log
+traffic doesn't count as activity, so a chatty background server can't hold
+off the idle teardown.
+
+Stages, report commands and scenes batches run as child processes, as
+`scenetest-run`, one queued update or dispatch at a time, in arrival order.
+The builtin `loc` and `bundle` reports read files the stages built, so they
+run as `scenetest-run` too (`agent.mjs --collect`), never inside the root
+agent. The agent keeps
+serving its local ingest and channel while a stage runs.
 
 ### Project hooks
 
@@ -132,7 +174,12 @@ non-zero exit marks the run failed, so no batch is left dangling.
 | `SCENETEST_REPO` | `owner/name` |
 | `SCENETEST_HEAD_SHA` / `SCENETEST_BASE_SHA` / `SCENETEST_BASE_REF` | what to build |
 | `SCENETEST_INGEST_URL` | origin of this deployment (`PUBLIC_BASE_URL`) |
-| `SCENETEST_BEARER_TOKEN` | the box's credential (channel + ingest API) |
+| `SCENETEST_BEARER_TOKEN` | the box's credential (channel + ingest API); agent-only, never passed to repo commands |
+
+The unit adds `SCENETEST_RUN_AS=scenetest-run`,
+`SCENETEST_BLOCK_METADATA=1`, and `DOCKER_HOST` for the run user's
+rootless daemon, which it starts first (`Wants=`/`After=scenetest-docker`).
+As root without `SCENETEST_RUN_AS`, the agent refuses to start.
 
 Scene subsets are not box-level: they arrive per run inside `dispatch`
 batches.
@@ -161,8 +208,14 @@ end-to-end before any DigitalOcean setup.
 ## Invariants
 
 - User code executes only on the disposable box, never in the worker.
-- The bearer token's plaintext exists in two places: the box's `run.env`
-  and the provision request that wrote it. D1 holds only the hash.
+- The bearer token's plaintext exists in three places: the box's `run.env`,
+  the droplet's `user_data` (served by the metadata endpoint, which repo
+  commands can't reach), and the provision request that wrote it. D1 holds
+  only the hash.
+- Repo commands never run as root and never see the bearer token.
+- A box accepts no inbound connections.
+- A box reports events only for runs dispatched to it (the coordinator's
+  `box_runs` table, written by `POST /dispatch`).
 - At most one live box per PR (unique partial index), and at most one
   connected box channel per coordinator (a new connection replaces the old).
 - Every `runner_instances` row reaches `destroyed` or `lost`; `lost` rows

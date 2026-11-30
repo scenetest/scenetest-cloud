@@ -7,6 +7,7 @@ import {
   homeDashboardWs,
   listPrRuns,
   getPrRunReport,
+  getPrBoxLog,
 } from './scenetest-bridge/routes.ts'
 import { postEvents, postRunComplete } from './routes/runner-ingest.ts'
 import { debugStubRun, debugBoxUpdate, debugBoxDispatch, debugResetPrLog, debugIdleCheck } from './routes/debug.ts'
@@ -75,6 +76,9 @@ const router = new Router()
   // once its events have gone by (the `?run=<id>` deep link).
   .get('/api/cloud/repos/:owner/:name/pr/:number/runs', withSession(listPrRuns))
   .get('/api/cloud/repos/:owner/:name/pr/:number/runs/:runId', withSession(getPrRunReport))
+  // What the PR's boxes shipped: agent log, stage and scenes output, unit
+  // journals. The only way to see inside a box, which accepts no connections.
+  .get('/api/cloud/repos/:owner/:name/pr/:number/box-log', withSession(getPrBoxLog))
   // Commands are PR-scoped: the PR names the coordinator, the run (if any) is a
   // field in the body, not the address.
   .post('/api/cloud/repos/:owner/:name/pr/:number/commands', withSession(postPrCommand))

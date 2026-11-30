@@ -14,7 +14,7 @@
 // this stage's watch globs.)
 
 import { spawn, execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -173,6 +173,19 @@ async function wsStatus(path, cookie, maxMs = 2000) {
 // mirrors it so a section that follows a retire does not fail on the bounce.
 // A channel refused for a real reason (a bad token) fails every attempt and
 // still throws, just later.
+// Hand a seeded run to a box through its coordinator, as createRun does. A
+// box may report events only for runs dispatched to it.
+async function dispatchRun(boxId, runId, prNumber, headSha) {
+  const res = await fetch(`${BASE}/api/debug/box-dispatch`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      boxId,
+      run: { runId, boxId, repo: 'demo/watched', prNumber, headSha, subset: null },
+    }),
+  })
+  if (res.status !== 202) throw new Error(`dispatch ${runId} → ${boxId}: ${res.status}`)
+}
+
 async function openBoxChannel(boxId, token, label, attempts = 5) {
   for (let attempt = 1; ; attempt++) {
     const ws = new WebSocket(`ws://127.0.0.1:${PORT}/api/boxes/${boxId}/channel?token=${token}`)
@@ -295,10 +308,14 @@ async function main() {
       body: raw,
     })
   }
-  const prPayload = (repo, n, sha) => ({
+  const prPayload = (repo, n, sha, headRepo = repo) => ({
     action: 'opened', number: n,
     repository: { full_name: repo },
-    pull_request: { state: 'open', head: { sha }, base: { ref: 'main', sha: 'base000' } },
+    pull_request: {
+      state: 'open',
+      head: { sha, repo: { full_name: headRepo } },
+      base: { ref: 'main', sha: 'base000', repo: { full_name: repo } },
+    },
   })
 
   check('bad signature → 401', (await hook('ping', {}, { badSig: true })).status === 401)
@@ -314,6 +331,11 @@ async function main() {
   check('duplicate delivery → dropped', (await j(await hook('ping', { zen: 'ok' }, { delivery: dupId }))).result === 'duplicate')
   check('unwatched repo → ignored',
     (await j(await hook('pull_request', prPayload('demo/unwatched', 1, 'aaa1')))).result === 'ignored:unwatched-repo')
+
+  const forked = await j(await hook('pull_request', prPayload('demo/watched', 7, 'fork01', 'mallory/watched')))
+  check('fork PR on a watched repo → ignored', forked.result === 'ignored:fork-pr', JSON.stringify(forked))
+  check('fork PR created no PR row and no run',
+    d1Query(persistDir, "SELECT (SELECT COUNT(*) FROM prs WHERE pr_number = 7) + (SELECT COUNT(*) FROM runs WHERE head_sha = 'fork01') AS n")[0].n === 0)
 
   const created = await j(await hook('pull_request', prPayload('demo/watched', 5, 'aaa2')))
   const webhookRunId = created.result?.startsWith('run-created:') ? created.result.slice('run-created:'.length) : null
@@ -349,7 +371,11 @@ async function main() {
   const closedPayload = {
     action: 'closed', number: 12,
     repository: { full_name: 'demo/watched' },
-    pull_request: { state: 'closed', head: { sha: 'closebox1' }, base: { ref: 'main', sha: 'base000' } },
+    pull_request: {
+      state: 'closed',
+      head: { sha: 'closebox1', repo: { full_name: 'demo/watched' } },
+      base: { ref: 'main', sha: 'base000', repo: { full_name: 'demo/watched' } },
+    },
   }
   const closed = await j(await hook('pull_request', closedPayload))
   check('closed PR with a live box → retired', closed.result === 'pr-closed:retired', JSON.stringify(closed))
@@ -415,6 +441,8 @@ async function main() {
 
   // Connect as the box; collect everything the coordinator sends.
   const { ws: box, inbox, wait: waitInbox } = await openBoxChannel('e2e-box-1', boxToken, 'box')
+  await dispatchRun('e2e-box-1', 'e2e-ws-run', 9, 'wsbox1')
+  await dispatchRun('e2e-box-1', 'e2e-team-run', 9, 'wsbox1')
 
   const flushed = await waitInbox((m) => m.kind === 'command')
   check('queued command flushed to box on connect',
@@ -442,6 +470,17 @@ async function main() {
   }))
   check('coordinator acked the events batch',
     (await waitInbox((m) => m.kind === 'ack' && m.count === 2)) !== null, JSON.stringify(inbox))
+
+  // A box reports events only for its own runs. e2e-agent-run is box 2's
+  // (PR 10); a run:end for it from box 1 must not settle it.
+  box.send(JSON.stringify({
+    kind: 'events', runId: 'e2e-agent-run',
+    events: [{ seq: 99, payload: { type: 'run:end', timestamp: 1, runId: 'e2e-agent-run', duration: 1, summary: { scenes: 1, completed: 1, failed: 0 } } }],
+  }))
+  check('box channel refuses events for another box\'s run',
+    (await waitInbox((m) => m.kind === 'error' && m.message.includes('e2e-agent-run'))) !== null, JSON.stringify(inbox))
+  check('the refused run:end left the other box\'s run unsettled',
+    d1Query(persistDir, "SELECT status, ended_at FROM runs WHERE id = 'e2e-agent-run'")[0].ended_at === null)
 
   // The coordinator derives D1 projections from the same event stream (#36):
   // no /scene-executions call, no stub hand-writes. run:start moves the run to
@@ -580,6 +619,12 @@ async function main() {
   // --- the real box agent, spawned in test mode -----------------------------
   console.log('· box agent (infra/box/agent.mjs)')
   const agentWork = mkdtempSync(join(tmpdir(), 'scenetest-agent-'))
+  // As root, the agent refuses to run repo commands as itself: give it
+  // `nobody`, which also exercises the real privilege drop. The run user
+  // has to traverse the work dir to reach its checkout.
+  const asRoot = process.getuid?.() === 0
+  if (asRoot) chmodSync(agentWork, 0o755)
+  const agentRepo = join(agentWork, 'repo')
   // Queue a pipeline update and a command before the agent exists; both must
   // arrive via flush on connect, update first (FIFO). The update's stage
   // drops a marker file so we can see it actually executed, and its vector
@@ -588,14 +633,19 @@ async function main() {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       boxId: 'e2e-box-2',
-      headSha: 'agbox1',
+      // Differs from the boot sha in run.env (agbox1): a warm-box update
+      // moves the checkout, and stages must see the sha it moved to.
+      headSha: 'agbox2',
       vector: { setup: 'hash-setup-1' },
       // The stage drops a known source file (loc counts 3 lines) and a tiny
       // built dist/ (the bundle report measures it: a 120-byte index chunk + a
       // 200-byte vendor chunk, both referenced from index.html → 320 eager raw).
+      // It also records its env and uid, and sleeps so the e2e can probe the
+      // agent mid-stage.
       stages: [{
         name: 'setup',
-        run: "mkdir -p src dist/assets && printf 'a\\nb\\nc\\n' > src/x.ts" +
+        run: 'echo stage-says-hello && touch stage-started && sleep 3 && env > stage-env.txt && id -u > stage-uid.txt' +
+          " && mkdir -p src dist/assets && printf 'a\\nb\\nc\\n' > src/x.ts" +
           " && head -c 120 /dev/zero | tr '\\0' a > dist/assets/index-abcd1234.js" +
           " && head -c 200 /dev/zero | tr '\\0' b > dist/assets/react-vendor-deadbeef.js" +
           " && printf '<script src=assets/index-abcd1234.js></script><link rel=modulepreload href=assets/react-vendor-deadbeef.js>' > dist/index.html" +
@@ -618,7 +668,7 @@ async function main() {
       // in for `scenetest --report-url $SCENETEST_REPORT_URL`: POST the
       // batched {events:[{seq,payload}]} envelope the 0.15 CLI sends, with a
       // run:end the agent settles the verdict from (1 failed → run failed).
-      scenes: `curl -s -X POST "$SCENETEST_REPORT_URL" -H 'content-type: application/json' -d '{"events":[{"seq":0,"payload":{"type":"run:start","timestamp":1,"runId":"e2e-agent-run","sceneCount":1}},{"seq":1,"payload":{"type":"run:end","timestamp":2,"runId":"e2e-agent-run","duration":1,"summary":{"scenes":1,"completed":0,"failed":1}}}]}'`,
+      scenes: `env > scenes-env.txt && curl -s -X POST "$SCENETEST_REPORT_URL" -H 'content-type: application/json' -d '{"events":[{"seq":0,"payload":{"type":"run:start","timestamp":1,"runId":"e2e-agent-run","sceneCount":1}},{"seq":1,"payload":{"type":"run:end","timestamp":2,"runId":"e2e-agent-run","duration":1,"summary":{"scenes":1,"completed":0,"failed":1}}}]}'`,
     }),
   })
   check('debug box-update queued (no box connected yet)',
@@ -639,12 +689,15 @@ async function main() {
       SCENETEST_BOX_ID: 'e2e-box-2',
       SCENETEST_REPO: 'demo/watched',
       SCENETEST_HEAD_SHA: 'agbox1',
+      SCENETEST_BASE_SHA: 'base000',
+      SCENETEST_BASE_REF: 'main',
       SCENETEST_INGEST_URL: BASE,
       SCENETEST_BEARER_TOKEN: boxToken,
       SCENETEST_WORK_DIR: agentWork,
       SCENETEST_LOCAL_PORT: '4998',
       SCENETEST_SKIP_CHECKOUT: '1',
       SCENETEST_NO_POWEROFF: '1',
+      ...(asRoot ? { SCENETEST_RUN_AS: 'nobody' } : {}),
     },
   })
   let agentLog = ''
@@ -653,8 +706,32 @@ async function main() {
 
   check('agent connected its channel',
     await waitFor(() => agentLog.includes('channel connected')), agentLog)
+  // Stages run asynchronously: while one sleeps, the agent still answers its
+  // local ingest. (A blocking stage held every request until it finished.)
+  await waitFor(() => existsSync(join(agentRepo, 'stage-started')), 8000)
+  const midStageStart = Date.now()
+  const midStage = await fetch('http://127.0.0.1:4998/events/..%2Fx', { method: 'POST', body: '{}' })
+  check('agent answers its local ingest while a stage runs',
+    midStage.status === 400 && Date.now() - midStageStart < 1500 && !existsSync(join(agentRepo, 'stage-ran.marker')),
+    `status ${midStage.status} after ${Date.now() - midStageStart}ms`)
   check('agent ran the queued pipeline stage',
-    await waitFor(() => existsSync(join(agentWork, 'stage-ran.marker'))), agentLog)
+    await waitFor(() => existsSync(join(agentRepo, 'stage-ran.marker'))), agentLog)
+  // The stage's environment is commandEnv()'s allowlist: no bearer token,
+  // nothing from run.env.
+  const stageEnv = readFileSync(join(agentRepo, 'stage-env.txt'), 'utf8')
+  check('pipeline stage env carries no bearer token',
+    stageEnv.includes('PATH=') && !stageEnv.includes('SCENETEST_BEARER_TOKEN') && !stageEnv.includes(boxToken), stageEnv)
+  check('pipeline stage env has no ingest URL',
+    !stageEnv.includes('SCENETEST_INGEST_URL'), stageEnv)
+  check('pipeline stage env names the box, repo, and commit',
+    ['SCENETEST_BOX_ID=e2e-box-2', 'SCENETEST_REPO=demo/watched', 'SCENETEST_BASE_SHA=base000', 'SCENETEST_BASE_REF=main']
+      .every((line) => stageEnv.split('\n').includes(line)), stageEnv)
+  check('pipeline stage env has the sha the update checked out, not the boot sha',
+    stageEnv.split('\n').includes('SCENETEST_HEAD_SHA=agbox2'), stageEnv)
+  if (asRoot) {
+    check('pipeline stage ran as the run user, not root',
+      readFileSync(join(agentRepo, 'stage-uid.txt'), 'utf8').trim() === '65534')
+  }
   check('agent received the queued command (flush on connect)',
     await waitFor(() => {
       try { return readFileSync(join(agentWork, 'e2e-agent-run.commands.jsonl'), 'utf8').includes('run:pause') }
@@ -683,6 +760,15 @@ async function main() {
         "SELECT value FROM overview_metrics WHERE stage = 'bundle' AND input_hash = 'bundle-h1' AND name = 'bundle.eager.raw'")
       return r.length === 1 && r[0].value === 320
     }), agentLog)
+  // A repo command can't pick the hash its report lands under: the overview
+  // tables are global, so a chosen hash would write onto another repo's page.
+  const forged = await fetch('http://127.0.0.1:4998/reports/not-a-stage', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ inputHash: 'victim-hash', reports: [{ type: 'metric', name: 'bundle.raw', value: 1 }] }),
+  })
+  check('agent relays no report for a stage outside its vector',
+    forged.status === 202 && (await j(forged)).relayed === false &&
+      d1Query(persistDir, "SELECT COUNT(*) AS n FROM overview_metrics WHERE input_hash = 'victim-hash'")[0].n === 0)
   // Point PR 10's run at these report hashes so the comparison view resolves
   // them (no base vector → every issue is "added").
   d1Query(persistDir,
@@ -704,19 +790,11 @@ async function main() {
       agentReports.comparison.issues.some((i) => i.stage === 'lint' && i.added.some((a) => a.message === 'debugger statement is not allowed')),
     JSON.stringify(agentReports.comparison))
 
-  // The scenes CLI on a box reports to the agent's local ingest; the agent
-  // relays up the channel and the coordinator appends to its SQLite log. seq 0
-  // shares this run's seq space with the dispatch's scenes report below (run:start
-  // seq 0, run:end seq 1) — one producer, one seq sequence — so run:end (seq 1)
-  // is a distinct (run_id, seq) and isn't dropped by the log's INSERT OR IGNORE.
-  const localIngest = await fetch('http://127.0.0.1:4998/events/e2e-agent-run', {
+  const traversal = await fetch('http://127.0.0.1:4998/events/..%2F..%2Fescaped', {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ events: [{ seq: 0, payload: { type: 'run:start', timestamp: Date.now(), runId: 'e2e-agent-run', sceneCount: 1 } }] }),
+    body: JSON.stringify({ events: [{ seq: 0, payload: { type: 'run:start' } }] }),
   })
-  check('agent local ingest accepts and relays', localIngest.status === 202 && (await j(localIngest)).relayed === true)
-  const agentReplay = await collectWs('/api/cloud/repos/demo/watched/pr/10/ws', cookie, 2500)
-  check('agent-relayed event reached viewer via WS',
-    agentReplay.events.some((e) => e.type === 'run:start'))
+  check('agent local ingest refuses a run id that leaves the work dir', traversal.status === 400)
 
   // Dispatch a batch: the agent runs the scenes command from the update,
   // which POSTs its event batch to $SCENETEST_REPORT_URL (the agent's local
@@ -733,11 +811,51 @@ async function main() {
       const replay = await collectWs('/api/cloud/repos/demo/watched/pr/10/ws', cookie, 1200)
       return replay.events.some((e) => e.type === 'run:end')
     }, 8000))
+  const scenesEnv = readFileSync(join(agentRepo, 'scenes-env.txt'), 'utf8')
+  check('scenes command env has the run wiring and no bearer token',
+    scenesEnv.includes('SCENETEST_REPORT_URL=http://127.0.0.1:4998/events/e2e-agent-run') &&
+      !scenesEnv.includes('SCENETEST_BEARER_TOKEN') && !scenesEnv.includes(boxToken), scenesEnv)
   check('agent settled the verdict from run:end (1 failing scene → failed)',
     await waitFor(async () => {
       const rows = d1Query(persistDir, "SELECT status FROM runs WHERE id = 'e2e-agent-run'")
       return rows[0].status === 'failed'
     }, 5000))
+  // The scenes CLI on a box reports to the agent's local ingest; the agent
+  // relays up the channel and the coordinator appends to its SQLite log. The
+  // run is dispatched by now, so the coordinator accepts it. seq 2 follows the
+  // scenes report's run:start (0) and run:end (1) in this run's seq space, so
+  // the log's INSERT OR IGNORE keeps it.
+  const localIngest = await fetch('http://127.0.0.1:4998/events/e2e-agent-run', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ events: [{ seq: 2, payload: { type: 'action:start', timestamp: Date.now(), runId: 'e2e-agent-run', actor: 'A', action: 'click', target: 'x' } }] }),
+  })
+  check('agent local ingest accepts and relays', localIngest.status === 202 && (await j(localIngest)).relayed === true)
+  check('agent-relayed event reached viewer via WS',
+    await waitFor(async () => {
+      const replay = await collectWs('/api/cloud/repos/demo/watched/pr/10/ws', cookie, 1200)
+      return replay.events.some((e) => e.type === 'action:start')
+    }, 5000))
+  // The agent ships its own log and repo command output up the channel; the
+  // PR's box-log endpoint serves it to signed-in users only.
+  const boxLog = async () => (await fetch(`${BASE}/api/cloud/repos/demo/watched/pr/10/box-log`, { headers: { cookie } })).text()
+  check('box log has the agent\'s own lines',
+    await waitFor(async () => (await boxLog()).includes('[agent] channel connected'), 5000), await boxLog())
+  check('box log has the stage\'s output under its stage name',
+    (await boxLog()).includes('[stage:setup] stage-says-hello'), await boxLog())
+  check('box log has the scenes command output under its run',
+    /\[scenes:e2e-agent-run\] \{"ok":true/.test(await boxLog()), await boxLog())
+  // Paging: a page names the next cursor; the cursor resumes after it.
+  const page = await fetch(`${BASE}/api/cloud/repos/demo/watched/pr/10/box-log?since=0&limit=2`, { headers: { cookie } })
+  const pageLines = (await page.text()).split('\n').filter(Boolean)
+  const nextSince = page.headers.get('x-box-log-last-id')
+  check('box log pages: limit caps the lines and names the next cursor',
+    pageLines.length === 2 && Number(nextSince) > 0, `${pageLines.length} lines, next ${nextSince}`)
+  const nextPage = (await (await fetch(`${BASE}/api/cloud/repos/demo/watched/pr/10/box-log?since=${nextSince}&limit=2`, { headers: { cookie } })).text())
+    .split('\n').filter(Boolean)
+  check('box log pages: the next page starts after the cursor',
+    nextPage.length > 0 && !pageLines.includes(nextPage[0]), JSON.stringify({ pageLines, nextPage }))
+  check('box log refuses a request without a session',
+    (await fetch(`${BASE}/api/cloud/repos/demo/watched/pr/10/box-log`)).status === 401)
   agent.kill('SIGTERM')
 
   // A failed pipeline stage retires the box (its runs cancel; reaper would
@@ -876,6 +994,7 @@ async function main() {
 
   // Drive the run's log into the PR object over its box channel.
   const { ws: artBox, inbox: artInbox } = await openBoxChannel('e2e-box-art', boxToken, 'art box')
+  await dispatchRun('e2e-box-art', 'e2e-artifact-run', 11, 'artif1')
   artBox.send(JSON.stringify({
     kind: 'events', runId: 'e2e-artifact-run',
     events: [
@@ -1017,6 +1136,7 @@ async function main() {
   // Connect the box channel: the coordinator records the box it coordinates (the
   // alarm's retire target) and arms the idle alarm.
   const { ws: idleBox, wait: waitIdleInbox } = await openBoxChannel('e2e-box-idle', boxToken, 'idle box')
+  await dispatchRun('e2e-box-idle', 'e2e-idle-run', 13, 'idlebox1')
   // Retiring a box closes the dev server's connections, so a request on a pooled
   // one can die in transit — the same bounce openBoxChannel retries through.
   // Retry rather than swallow: a lost request means the alarm never ran.
