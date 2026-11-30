@@ -78,14 +78,16 @@ useradd --system --create-home --home-dir /home/scenetest-run --shell /bin/bash 
 usermod --add-subuids 100000-165535 --add-subgids 100000-165535 scenetest-run
 
 # A system unit rather than the per-user unit dockerd-rootless-setuptool.sh
-# writes, so scenetest-runner can order itself after it. The [Service]
-# settings follow the setuptool's unit, except TimeoutStartSec: its
-# TimeoutSec=0 would let a daemon that never reports ready hold the runner
-# back forever. Started by scenetest-runner's Wants=.
-# The cgroupfs driver is required: in rootless mode Docker's default systemd
-# driver places containers under scenetest-run's systemd user instance, which
-# a system unit never starts, so every container fails to create. Rootless
-# cgroupfs means no per-container cgroups; --memory and --cpus are ignored.
+# writes, so scenetest-runner can order itself after it. Started by
+# scenetest-runner's Wants=. The [Service] settings follow the setuptool's
+# unit, with two differences that look removable but aren't:
+# - TimeoutStartSec: the setuptool's TimeoutSec=0 would let a daemon that
+#   never reports ready hold the runner back forever.
+# - --exec-opt native.cgroupdriver=cgroupfs: in rootless mode Docker's
+#   default systemd driver places containers under scenetest-run's systemd
+#   user instance, which a system unit never starts, so every container
+#   fails to create. Rootless cgroupfs means no per-container cgroups;
+#   --memory and --cpus are ignored.
 cat > /etc/systemd/system/scenetest-docker.service <<'UNIT'
 [Unit]
 Description=rootless Docker for scenetest-run
