@@ -82,6 +82,10 @@ usermod --add-subuids 100000-165535 --add-subgids 100000-165535 scenetest-run
 # settings follow the setuptool's unit, except TimeoutStartSec: its
 # TimeoutSec=0 would let a daemon that never reports ready hold the runner
 # back forever. Started by scenetest-runner's Wants=.
+# The cgroupfs driver is required: in rootless mode Docker's default systemd
+# driver places containers under scenetest-run's systemd user instance, which
+# a system unit never starts, so every container fails to create. Rootless
+# cgroupfs means no per-container cgroups; --memory and --cpus are ignored.
 cat > /etc/systemd/system/scenetest-docker.service <<'UNIT'
 [Unit]
 Description=rootless Docker for scenetest-run
@@ -96,7 +100,7 @@ RuntimeDirectory=scenetest-docker
 RuntimeDirectoryMode=0700
 Environment=XDG_RUNTIME_DIR=/run/scenetest-docker
 Environment=PATH=/usr/bin:/sbin:/usr/sbin:/bin
-ExecStart=/usr/bin/dockerd-rootless.sh
+ExecStart=/usr/bin/dockerd-rootless.sh --exec-opt native.cgroupdriver=cgroupfs
 ExecReload=/bin/kill -s HUP $MAINPID
 TimeoutStartSec=180
 Restart=always

@@ -160,6 +160,7 @@ stay out of reach.
 - Repo commands can't install system packages. There is no `sudo`, so
   `apt-get install` in a `run` line and `playwright install --with-deps`
   fail. The image preinstalls Playwright's system libraries.
-- Container resource limits (`--memory`, `--cpus`) are untested on boxes.
-  Docker supports them in rootless mode only with cgroup v2 and a systemd
-  user session, and the box's daemon runs from a system unit instead.
+- Docker ignores container resource limits (`--memory`, `--cpus`) on boxes.
+  The box's rootless daemon uses the cgroupfs driver, which gets no
+  per-container cgroups. Docker's systemd driver would enforce the limits,
+  but it needs a systemd user instance for scenetest-run.
