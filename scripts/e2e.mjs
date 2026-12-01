@@ -663,6 +663,9 @@ async function main() {
           run: `echo '{"diagnostics":[{"message":"debugger statement is not allowed","code":"eslint(no-debugger)","severity":"warning","filename":"src/x.ts","labels":[{"span":{"offset":0,"length":8,"line":1,"column":1}}]}],"number_of_files":1}'`,
         },
         { name: 'bundle', type: 'bundle', inputHash: 'bundle-h1', watch: ['src/**'], dist: 'dist' },
+        // Over the agent's 4 MiB report limit: not shipped, and the channel
+        // survives it (every check after this one runs on the same socket).
+        { name: 'huge', type: 'lint', inputHash: 'huge-h1', tool: 'oxlint', run: "head -c 5000000 /dev/zero | tr '\\0' a" },
       ],
       // The scenes command from pipeline.json rides the update. This stands
       // in for `scenetest --report-url $SCENETEST_REPORT_URL`: POST the
@@ -760,6 +763,18 @@ async function main() {
         "SELECT value FROM overview_metrics WHERE stage = 'bundle' AND input_hash = 'bundle-h1' AND name = 'bundle.eager.raw'")
       return r.length === 1 && r[0].value === 320
     }), agentLog)
+  check('agent does not ship a report whose output is over its limit',
+    await waitFor(async () => {
+      const text = await (await fetch(`${BASE}/api/cloud/repos/demo/watched/pr/10/box-log`, { headers: { cookie } })).text()
+      return text.includes('report huge not shipped')
+    }, 8000) &&
+      d1Query(persistDir, "SELECT COUNT(*) AS n FROM overview_issues WHERE input_hash = 'huge-h1'")[0].n === 0,
+    agentLog)
+  const oversizeBody = await fetch('http://127.0.0.1:4998/reports/setup', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ reports: [{ type: 'metric', name: 'x', value: 1, pad: 'p'.repeat(5_000_000) }] }),
+  })
+  check('agent local ingest refuses a body over its limit', oversizeBody.status === 413, `got ${oversizeBody.status}`)
   // A repo command can't pick the hash its report lands under: the overview
   // tables are global, so a chosen hash would write onto another repo's page.
   const forged = await fetch('http://127.0.0.1:4998/reports/not-a-stage', {
