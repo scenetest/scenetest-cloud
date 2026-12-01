@@ -198,13 +198,34 @@ export class LogShipper {
 
 const shipper = new LogShipper()
 
+// The cloud closes the socket on a message over 32 MiB, and everything queued
+// on it is lost with it. FRAME_MAX keeps every frame well under that; the
+// caps below keep report output and local-ingest bodies under FRAME_MAX.
+const FRAME_MAX = 8 * 1024 * 1024
+const REPORT_OUTPUT_MAX = 4 * 1024 * 1024
+const INGEST_BODY_MAX = 4 * 1024 * 1024
+
+// The one way a message goes up the channel. Refuses a frame over FRAME_MAX
+// (logged, not sent) rather than lose the socket to it.
+function sendFrame(message) {
+  if (ws?.readyState !== WebSocket.OPEN) return false
+  const frame = JSON.stringify(message)
+  const bytes = Buffer.byteLength(frame)
+  if (bytes > FRAME_MAX) {
+    log(`not sending a ${message.kind} message of ${bytes} bytes; the limit is ${FRAME_MAX}`)
+    return false
+  }
+  ws.send(frame)
+  return true
+}
+
 function shipLine(source, line) {
   shipper.ship(source, line)
 }
 
 function flushLog() {
   if (ws?.readyState !== WebSocket.OPEN) return
-  for (const lines of shipper.drain()) ws.send(JSON.stringify({ kind: 'log', lines }))
+  for (const lines of shipper.drain()) sendFrame({ kind: 'log', lines })
 }
 
 const log = (...args) => {
@@ -283,27 +304,33 @@ function runRepo(file, args, { source, env, ...opts } = {}) {
   })
 }
 
-// Run a repo command as the run user and collect its stdout (up to maxBytes;
-// the rest is dropped) and exit code. stderr is shipped like runRepo's
+// Run a repo command as the run user and collect its stdout and exit code.
+// Past maxBytes, stdout is no longer kept and `overflow` is true. stderr is shipped like runRepo's
 // output. Settles once the process has exited and its stdout has ended, or
 // 5 s after exit if a background child still holds stdout open.
-function captureRepo(file, args, { source, maxBytes = 32 * 1024 * 1024, ...opts } = {}) {
+function captureRepo(file, args, { source, maxBytes = REPORT_OUTPUT_MAX, ...opts } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(file, args, { stdio: ['ignore', 'pipe', 'pipe'], ...asRunUser(), ...opts })
     const chunks = []
     let bytes = 0
+    let overflow = false
     let exitCode = null
     let ended = false
     let settled = false
     const settle = () => {
       if (settled) return
       settled = true
-      resolve({ stdout: Buffer.concat(chunks).toString('utf8'), code: exitCode })
+      resolve({ stdout: overflow ? '' : Buffer.concat(chunks).toString('utf8'), code: exitCode, overflow, bytes })
     }
     child.stdout.on('data', (c) => {
-      if (bytes + c.length > maxBytes) return
-      chunks.push(c)
       bytes += c.length
+      if (overflow) return
+      if (bytes > maxBytes) {
+        overflow = true
+        chunks.length = 0
+        return
+      }
+      chunks.push(c)
     })
     child.stdout.on('end', () => {
       ended = true
@@ -453,11 +480,7 @@ function relayEvents(runId, events) {
   for (const e of events) {
     appendFileSync(join(WORK_DIR, `${runId}.jsonl`), JSON.stringify(e.payload ?? e) + '\n')
   }
-  if (ws?.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ kind: 'events', runId, events }))
-    return true
-  }
-  return false
+  return sendFrame({ kind: 'events', runId, events })
 }
 
 // Relay a stage's report batch upstream (#25). Stage-scoped, not run-scoped:
@@ -468,11 +491,7 @@ function relayEvents(runId, events) {
 function relayReport(stage, reports) {
   const inputHash = currentVector[stage] ?? ''
   appendFileSync(join(WORK_DIR, `reports.jsonl`), JSON.stringify({ stage, inputHash, reports }) + '\n')
-  if (ws?.readyState === WebSocket.OPEN && inputHash) {
-    ws.send(JSON.stringify({ kind: 'report', stage, inputHash, reports }))
-    return true
-  }
-  return false
+  return inputHash ? sendFrame({ kind: 'report', stage, inputHash, reports }) : false
 }
 
 // Ship a report's raw output up the channel (#25). The worker parses it with
@@ -480,11 +499,7 @@ function relayReport(stage, reports) {
 // relativize file paths so an issue's identity is stable across base/head.
 function relayReportRaw(name, type, inputHash, raw, root, tool, exitCode) {
   appendFileSync(join(WORK_DIR, `reports.jsonl`), JSON.stringify({ name, type, inputHash, exitCode }) + '\n')
-  if (ws?.readyState === WebSocket.OPEN && inputHash) {
-    ws.send(JSON.stringify({ kind: 'report-raw', name, type, inputHash, raw, root, tool, exitCode }))
-    return true
-  }
-  return false
+  return inputHash ? sendFrame({ kind: 'report-raw', name, type, inputHash, raw, root, tool, exitCode }) : false
 }
 
 // Run one report from the update's plan. Builtin `loc` is pure IO (walk +
@@ -500,7 +515,8 @@ async function runReport(item, cwd) {
       const spec = item.type === 'loc'
         ? { type: 'loc', cwd, watch: item.watch ?? [], exclude: item.exclude ?? [] }
         : { type: 'bundle', cwd, dist: item.dist || 'dist' }
-      const { stdout, code } = await captureRepo(process.execPath, [AGENT_PATH, '--collect', JSON.stringify(spec)], { cwd, source })
+      const { stdout, code, overflow, bytes } = await captureRepo(process.execPath, [AGENT_PATH, '--collect', JSON.stringify(spec)], { cwd, source })
+      if (overflow) return logOversizeReport(item.name, bytes)
       if (code !== 0) throw new Error(`collector exited ${code}`)
       relayReportRaw(item.name, item.type, item.inputHash, stdout, cwd, undefined, 0)
       return
@@ -508,11 +524,18 @@ async function runReport(item, cwd) {
     if (typeof item.run !== 'string') return
     // Linters exit non-zero when they find problems — that's not a failure,
     // the findings are on stdout. Capture them and pass the code along.
-    const { stdout, code } = await captureRepo('bash', ['-c', item.run], { cwd, source })
+    const { stdout, code, overflow, bytes } = await captureRepo('bash', ['-c', item.run], { cwd, source })
+    if (overflow) return logOversizeReport(item.name, bytes)
     relayReportRaw(item.name, item.type, item.inputHash, stdout, cwd, item.tool, code)
   } catch (err) {
     log(`report ${item.name} failed: ${err.message}`)
   }
+}
+
+// A report's output over REPORT_OUTPUT_MAX isn't shipped: cut short, it
+// wouldn't parse, and whole, it could close the channel.
+function logOversizeReport(name, bytes) {
+  log(`report ${name} not shipped: its output was ${bytes} bytes, over the ${REPORT_OUTPUT_MAX}-byte limit`)
 }
 
 // `node agent.mjs --collect <spec>`: run one builtin collector and print its
@@ -633,8 +656,22 @@ function startLocalIngest() {
       return
     }
     let body = ''
-    req.on('data', (c) => { body += c })
+    let received = 0
+    let tooLarge = false
+    req.on('data', (c) => {
+      if (tooLarge) return
+      received += c.length
+      body += c
+      if (received > INGEST_BODY_MAX) {
+        tooLarge = true
+        body = ''
+      }
+    })
     req.on('end', () => {
+      if (tooLarge) {
+        res.writeHead(413).end(`body over ${INGEST_BODY_MAX} bytes`)
+        return
+      }
       let parsed
       try {
         parsed = JSON.parse(body)

@@ -108,8 +108,11 @@ channel as `{ kind: 'log', lines }`. Lines wait in the agent until the
 channel is connected, so a clone that fails at boot still arrives. Repo
 output ships at up to 200 lines per second, in bursts of up to 2,000; the
 rest stays in the box's journal, and the log says how many lines were held
-back. The agent's own lines are never held back. Each channel message
-carries at most 256 KB of lines. The PR coordinator keeps the newest 50,000
+back. The agent's own lines are never held back. Each log message
+carries at most 256 KB of lines. No message of any kind goes up the
+channel over 8 MiB (Cloudflare closes a socket on one over 32 MiB): report
+output over 4 MiB isn't shipped, and the local ingest answers 413 to a
+body over 4 MiB. The PR coordinator keeps the newest 50,000
 lines per PR in its SQLite (`box_log`), outside the event log. Signed-in
 users read them as plain text, a page at a time:
 
