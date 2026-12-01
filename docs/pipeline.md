@@ -126,9 +126,11 @@ Types today:
 How it works: the box runs/collects each report after the build is ready and
 ships the raw output up; scenetest-cloud owns the parser for each `type`, so
 you don't normalize anything yourself. A malformed report entry is dropped and
-ignored — it never disables stage caching or blocks a run. A report whose
-output is over 4 MiB isn't shipped, and the box log says so; narrow its
-`watch` or its command's output if you hit that. More types
+ignored — it never disables stage caching or blocks a run.
+
+Keep reports small. A report whose output is over 4 MiB isn't shipped, and
+the box log says so. If a report hits the limit, report errors only. If the
+errors alone don't fit, fix those before adding the report. More types
 (formatter, unit tests, bundle size) are landing behind the same shape.
 
 The PR comparison is base-vs-head per report. For issue lists (lint,
